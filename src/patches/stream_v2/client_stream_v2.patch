@@ -1,0 +1,66 @@
+--- a/src/client/ni_client_opt.rs
++++ b/src/client/ni_client_opt.rs
+@@ -328,7 +328,9 @@
+     let mut wire=UnixStream::connect("server.sock")?;
+     let name=cmd["name"].as_str().unwrap();assert!(name.bytes().all(|x|x.is_ascii_alphanumeric()));
+     let compact=cmd["compact"].as_bool()==Some(true);
+-    let mode_tag:u64=if compact{2}else{3};
++    // engine protocol v2: {"compact":true,"stream":true} selects wire mode 4 (the engine replies step by step)
++    let stream=compact&&cmd["stream"].as_bool()==Some(true);
++    let mode_tag:u64=if stream{4}else if compact{2}else{3};
+     let dir=format!("client/{name}");fs::create_dir(&dir)?;
+     let mut log=File::create(format!("{dir}/client.jsonl"))?;
+     let mut raw_opt:Option<usize>=None;
+@@ -366,10 +368,14 @@
+         wire.write_all(&(ids.len()as u64).to_le_bytes())?;wire.write_all(&(gen as u64).to_le_bytes())?;
+         wire.write_all(bytes(&up))?;
+         let sent=Instant::now();
+-        let mut cnt=[0u8;8];wire.read_exact(&mut cnt)?;
+-        let steps=u64::from_le_bytes(cnt)as usize;assert_eq!(steps,ids.len()+gen-1);
+-        let server_s=sent.elapsed().as_secs_f64();
+-        let mut hdrs=vec![[0u64;5];steps];wire.read_exact(buf(&mut hdrs[..]))?;
++        let steps=if stream{ids.len()+gen-1}else{
++            let mut cnt=[0u8;8];wire.read_exact(&mut cnt)?;
++            let steps=u64::from_le_bytes(cnt)as usize;assert_eq!(steps,ids.len()+gen-1);steps
++        };
++        let mut server_s=sent.elapsed().as_secs_f64();
++        let mut hdrs=vec![[0u64;5];steps];
++        // v2: one 40-byte header per step as it finishes; the prefill headers first, each token step's header in the loop below
++        if stream{wire.read_exact(buf(&mut hdrs[..ids.len()-1]))?;}else{wire.read_exact(buf(&mut hdrs[..]))?;}
+         let mut down=8+steps*40;
+         let mut tokens=Vec::new();let mut worst=0f64;let mut worst_bit_err=0f64;let mut matches=0usize;let mut compact_matches=0usize;
+         let mut cbits=vec![0u32;17*lw];
+@@ -378,6 +384,7 @@
+             let step=ids.len()-1+g;
+             let input=if g==0{ids[ids.len()-1]}else{tokens[g-1]};
+             if compact{
++                if stream{wire.read_exact(buf(&mut hdrs[step..step+1]))?;}
+                 wire.read_exact(buf(&mut cbits[..]))?;
+                 down+=17*lw*4;
+                 let (token,berr)=decode_compact_bits(&cbits,s_lwe,p0);
+@@ -390,6 +397,10 @@
+                     "wall_ms":f64::from_bits(hdrs[step][4])});
+                 writeln!(log,"{}",row)?;
+                 if g<5||g%16==15||g+1==gen{println!("{} {} gen {} length {} [COMPACT 57KB] => token {} bit_err {:.4} gpu {:.1} ms",name,trial,g+1,step+2,token,berr,f64::from_bits(hdrs[step][1]));}
++                if stream{
++                    writeln!(back,"{}",json!({"event":"token","trial":trial,"g":g,"token":token,"bit_err":berr,"gpu_ms":f64::from_bits(hdrs[step][1])}))?;
++                    back.flush()?;
++                }
+                 tokens.push(token);ct+=1;
+             }else{
+                 let mut sel=[CtWire{header:hdr(5,level(a,4),2f64.powi(43)),data:vec![0;2*5*N]},CtWire{header:hdr(5,level(a,4),2f64.powi(43)),data:vec![0;2*5*N]}];
+@@ -431,12 +442,13 @@
+             }
+         }
+         let dec_ms=dec_start.elapsed().as_secs_f64()*1e3;
++        if stream{server_s=sent.elapsed().as_secs_f64();}
+         generated+=gen;
+         let gpu:Vec<f64>=hdrs.iter().map(|h|f64::from_bits(h[1])).collect();
+         let stage:Vec<f64>=hdrs.iter().map(|h|f64::from_bits(h[4])).collect();
+         let gsl=&gpu[ids.len()-1..];let ssl=&stage[ids.len()-1..];
+         let down_compact_B=8+steps*40+gen*17*lw*4;
+-        trials.push(json!({"trial":trial,"prompt":ids,"prompt_len":ids.len(),"gen":gen,"compact":compact,"tokens":tokens,
++        trials.push(json!({"trial":trial,"prompt":ids,"prompt_len":ids.len(),"gen":gen,"compact":compact,"stream":stream,"tokens":tokens,
+             "argmax_match":matches,"compact_match":compact_matches,"worst_purity":worst,"worst_bit_err":worst_bit_err,
+             "encrypt_ms":enc_ms,"decrypt_ms":dec_ms,"server_s":server_s,"up_B":up.len()*4+16,"down_B":down,"down_compact_B":down_compact_B,"steps":steps,
+             "gpu_ms_all":gpu,"stage_ms_all":stage,"vram_B_max":hdrs.iter().map(|h|h[2]).max(),

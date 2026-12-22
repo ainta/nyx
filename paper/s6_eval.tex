@@ -1,0 +1,274 @@
+\section{Evaluation}
+\label{sec:eval}
+
+We evaluate five questions on live NVIDIA B200 hardware: single-GPU latency
+and algorithmic speedup (\S\ref{sec:eval-latency}), communication and client
+CPU cost (\S\ref{sec:eval-wire}), token-level fidelity at scale
+(\S\ref{sec:fidelity}), finite-domain safety under rare vocabulary outliers
+(\S\ref{sec:glitch}), and tie safety (\S\ref{sec:eval-ties}), before comparing
+against Bel-0 and academic systems (\S\ref{sec:eval-compare}).
+
+\subsection{Methodology}
+
+All experiments execute frozen, unmodified Llama-3.1-8B-Instruct
+(8,030,261,248 parameters) on one NVIDIA B200 (\SI{191.5}{GB} memory,
+\SI{178.34}{GiB} CUDA arena cap) with strictly separated CPU client and GPU
+server processes communicating over a local Unix socket (with server-side
+decryption disabled and zero intermediate client rounds). Latencies are
+GPU-timed in steady state after CUDA-graph capture. We compare encrypted
+selections against four plaintext references—FP64, FP32, BF16, and \emph{poly}
+(exact cleartext evaluation of our polynomial circuit)—reporting teacher-forced
+top-1 disagreement with 95\% Wilson confidence intervals, KL divergence, and
+maximum overridden logit gap $\Delta$.
+
+\subsection{Latency, Speedup, and Memory}
+\label{sec:eval-latency}
+
+\begin{table}[t]
+\caption{Measured \sys engine performance on one NVIDIA B200 (steady state,
+128-token prompt and 32 generated tokens unless noted).}
+\label{tab:headline}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+\multicolumn{2}{@{}l}{\emph{Time}} \\
+Decode step, compact production mode & \SI{945.65}{ms} (1.057\tok) \\
+\quad 32-layer 8-stage decoder / 128K argmax & \SI{676.3}{ms} / \SI{268.9}{ms} \\
+Decode step, audited mode & 947.0--\SI{948.9}{ms} \\
+Prefill step (sequential) & $\approx$\SI{676}{ms} per prompt token \\
+Total server wall time ($128\to 32$) & \SI{117.1}{s} \\
+Engine startup including key import & \SI{66.9}{s} \\
+Client keygen (12 CPU threads) / decrypt & \SI{13.97}{s} / \SI{0.65}{ms/tok} \\
+Client round-trips during generation & 0 \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{GPU Memory \& Communication}} \\
+Peak / steady arena VRAM (of \SI{178.34}{GiB}) & 168.13 / \SI{167.60}{GiB} \\
+Evaluation keys (one-time per client) & \SI{7.70}{GB} (7,695,529,455 B) \\
+Prompt upload (one-shot, 128 tokens) & \SI{320.04}{MiB} (\SI{2.50}{MiB/tok}) \\
+Output download, compact 17-bit LWE & \SI{1.75}{MiB} (57,188 B/tok) \\
+Output download, audited (selectors + logits) & \SI{257.76}{MiB} (\SI{8.05}{MiB/tok}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_latency_path.pdf}
+\caption{End-to-end single-B200 decode latency across optimization stages.
+Interactive decoding drops $7.0\times$ from \SI{4.92}{s} to \SI{0.705}{s}
+(8-stage) via subring projections and $214\to 66$ lift collapse. Closing the
+loop on the server with hybrid argmax reaches \SI{0.946}{s} (1.057\tok) with
+zero client rounds. Open markers denote 7-stage attention ($3\times$ higher KL).}
+\label{fig:path}
+\end{figure}
+
+Table~\ref{tab:headline} and Figure~\ref{fig:path} summarize single-B200
+performance. Starting from our context-512 Perseus baseline (\SI{4.92}{s/tok}),
+subring-factored projections and $214\to 66$ lift collapse cut interactive
+8-stage decode $7.0\times$ to \SI{705.3}{ms/tok} (\SI{666.1}{ms} with 7-stage
+attention). Moving token selection and re-embedding onto the GPU initially
+costs \SI{472.1}{ms} (\SI{1.128}{s/tok} total); resident lifts, direct
+single-PBS normalization, $k_\ell=2$ multi-LUT PBS, and the 28,643-node CUDA
+graph reduce argmax $1.76\times$ to \SI{268.9}{ms}, achieving
+\SI{945.65}{ms/tok} (1.057\tok) in compact mode—only 34\% slower than
+same-host interactive 8-stage decoding while eliminating all per-token round
+trips. Steady arena footprint is \SI{167.60}{GiB} (peak \SI{168.13}{GiB},
+leaving over \SI{10}{GiB} headroom), and sequential prefill takes
+$\approx$\SI{86}{s} for 128 prompt tokens.
+
+\subsection{Communication and Client Cost}
+\label{sec:eval-wire}
+
+Per Table~\ref{tab:headline}, compact 17-bit LWE output (\SI{57.2}{kB/tok},
+\SI{1.75}{MiB} for 32 tokens) cuts downloads $146.2\times$ relative to audited
+transcripts and $91.4\times$ relative to selector-only CKKS return, with zero
+bytes exchanged during generation. Client CPU decryption takes \SI{20.82}{ms}
+for 32 tokens (\SI{0.65}{ms/tok}) versus 739--\SI{890}{ms} in audited mode.
+Prompt upload remains large at \SI{2.50}{MiB} per token (\SI{320}{MiB} for 128
+tokens) because each prompt token travels as two seeded five-limb selector
+pages; LWE-packed prompt compression is an immediate target for future work.
+
+\subsection{Fidelity at Scale}
+\label{sec:fidelity}
+
+\begin{table}[t]
+\caption{Teacher-forced top-1 disagreement against plaintext references with
+95\% Wilson confidence intervals and maximum overridden logit gap $\Delta$.}
+\label{tab:fidelity}
+\small
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrlr@{}}
+\toprule
+Reference & Dis. & \% [95\% CI] & Max $\Delta$ \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{623 audited tokens, 14 prompts, context up to 512}} \\
+FP32 plaintext & 5 & 0.80 [0.34, 1.86] & 0.268 \\
+BF16 plaintext & 8 & 1.28 [0.65, 2.51] & 0.250 \\
+Exact polynomial (\code{poly}) & 4 & 0.64 [0.25, 1.64] & 0.038 \\
+\emph{Control:} BF16 vs.\ FP32 & 5 & 0.80 [0.34, 1.86] & --- \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{\LargeTokens\ audited tokens, \LargePrompts\ prompts $\times$ 128 tokens (default table)}} \\
+FP64 plaintext (all) & \LargeFheFpDis & \LargeFheFpPct\ \LargeFheFpCI & \LargeFheFpMaxGap \\
+\quad \emph{excl.\ \LargeGlitchFlips\ glitch flips (\S\ref{sec:glitch})} & \LargeFheFpNoGlitchDis & \LargeFheFpNoGlitchPct\ \LargeFheFpNoGlitchCI & \LargeFheFpNoGlitchMaxGap \\
+BF16 plaintext & \LargeFheBfDis & \LargeFheBfPct\ \LargeFheBfCI & \LargeFheBfMaxGap \\
+Exact polynomial (\code{poly}) & \LargeFhePolyDis & \LargeFhePolyPct\ \LargeFhePolyCI & \LargeFhePolyMaxGap \\
+\emph{Control:} \code{poly} vs.\ FP64 & \LargePolyFpDis & \LargePolyFpPct\ \LargePolyFpCI & \LargePolyFpMaxGap \\
+\emph{Control:} BF16 vs.\ FP64 & \LargeBfFpDis & \LargeBfFpPct\ \LargeBfFpCI & \LargeBfFpMaxGap \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:fidelity} reports two live B200 suites. On the 623-token diverse
+and full-context ($\mathrm{ctx}=512$) suite spanning 12 domains (chat, Python
+and Rust code, arithmetic, WikiText, Korean, French, JSON, multi-turn) plus
+$128\to 128$ and $401\to 111$ rollouts, encrypted inference disagrees with FP32
+on 5/623 tokens (0.80\%, matching plaintext BF16 vs.\ FP32 identically;
+$\mathrm{KL}=1.3\times 10^{-3}$, 11/12 short prompts matching FP32 verbatim).
+
+Scaling to \LargeTokens\ autonomous tokens (\LargePrompts\ prompts $\times$ 128
+tokens across seven categories, $0$ non-finite, steady \LargeSteadyMs\,ms/tok
+over \SI{11651}{s} of continuous B200 execution) reveals two findings. First,
+excluding \LargeGlitchFlips\ outliers caused by the finite-domain effect
+analyzed next, FHE disagrees with FP64 on \LargeFheFpNoGlitchPct\%
+($\max\Delta=\LargeFheFpNoGlitchMaxGap$), with overlapping Wilson intervals
+against plaintext BF16's \LargeBfFpPct\% ($\max\Delta=\LargeBfFpMaxGap$), and
+free-running perplexity closely matches FP64 (\LargeFrPplFhe\ vs.\
+\LargeFrPplRef, \LargeFrExactPrompts\ full 128-token verbatim matches). Second,
+decomposing error via \code{poly} shows that cryptographic FHE noise
+($\mathrm{KL}=\LargeFhePolyKL$) contributes less than one-third of total KL
+divergence compared to polynomial approximations
+($\mathrm{KL}=\LargePolyFpKL$).
+
+\subsection{Finite-Domain Safety and Glitch-Token Overflow}
+\label{sec:glitch}
+
+Small evaluations ($<1{,}000$ tokens) showed zero argmax anomalies. At
+\LargeTokens\ tokens, however, all \LargeGlitchFlips\ large mismatches
+($\Delta\ge 0.5$) occurred on a single SQL prompt: despite pristine FHE server
+logits ($\mathrm{KL}=2.2\times 10^{-6}$ vs.\ FP64), encrypted argmax emitted
+Llama-3.1's under-trained glitch token 82000 (\code{".scalablytyped"}) with
+$\Delta$ up to 65.16.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_glitch_tail.pdf}
+\caption{Degree-19 Chebyshev $\softplus^2$ tail behaviour. At $z=-18.13$
+(glitch token 82000), the default interval explodes past typical top-1 scores
+($0.564 > 0.30$); widening the interval and scaling by $0.80$ suppresses it to
+$7.4\times 10^{-8}$ and shifts the negative cliff from $-17.1\sigma$ to
+$-31.7\sigma$ at zero runtime cost.}
+\label{fig:glitch}
+\end{figure}
+
+\para{Root cause and zero-cost fix.} At those steps, token 82000 plunged to
+standardized logit $z_{\min}=-18.13$. Our default degree-19 Chebyshev table
+fitted $\softplus$ on $t=(z-3)/22\in[-0.85,+1.05]$, covering
+$z\in[-15.7,+26.1]$. Outside $[-1,1]$, Chebyshev polynomials $T_{19}(\tau)$
+grow exponentially: past its left cliff at $-17.1\sigma$, $P(-18.13)$ jumped to
+$+0.751$, and Stage-C squaring produced $P^2=0.564$, exceeding the true top-1
+token ($\approx 0.30$; Figure~\ref{fig:glitch}). Refitting the startup table to
+$0.80\cdot\softplus(14t)/14$ on $t\in[-1.50,+1.30]$ widens safe coverage to
+$z\in[-30.0,+31.6]$ (cliff $-31.7\sigma$), drops $P(-18.13)^2$ by
+$7.7\times 10^6\times$ to $7.4\times 10^{-8}$, and lowers peak Round-0 norm
+$S_{2,r0}$ from $2.83$ to $1.19$—with \emph{zero} binary edits, latency
+overhead, or VRAM change.
+
+Live B200 re-evaluation with the widened table passes 698/698 tie-stress rows
+(including all 3 replayed failing rows at $0.0000$ gap), recovers 256/256
+(100\%) teacher-forced and free-running verbatim FP64 tokens on the failing
+code prompts at \SI{945.58}{ms/tok} (1.058\tok compact), and clears all 10
+analytical circuit bounds across 26,240 pre-flight FP32 tokens (where a later
+chunk hit $z=-19.51$ and adversarial SQL hit $-23.40$; Table~\ref{tab:bounds}).
+A full 25,600-token live sweep under the widened table is underway.
+
+\begin{table}[t]
+\caption{Complete finite-domain bounds of the encrypted argmax circuit versus
+extrema observed over 26,240 FP32 tokens (25,600 diverse + 640 adversarial).}
+\label{tab:bounds}
+\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Circuit bound & Safe domain & Observed (26.2K tok) \\
+\midrule
+Chebyshev (widened) & $z\in[-30.0,+31.6]$ & $[-19.5,+24.9]$ (adv.\ $-23.4$) \\
+Mean PBS ($\mathsf{tv}_4$) & $\mu\in[-7.75,+8.60]$ & $[-3.50,+4.40]$ \\
+Inv-std PBS ($\mathsf{tv}_5$) & $\sigma < 4.04$ & $[1.49, 3.16]$ \\
+Entry scale ($x/64$) & $|x| < 64.0$ & $\max|x|=47.55$ \\
+Pad floor ($u_{\mathrm{pad}}$) & $x_{\max} > -19.2$ & $x_{\max} \ge +11.77$ \\
+Round-0 norm ($S_{2,r0}$) & $S_{2,r0} < 4.0$ & $\le 1.19$ (was $2.83$) \\
+Direct PBS ($r=5..9$) & $S_2 < 1.15$ & $\le 0.810$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Tie Safety}
+\label{sec:eval-ties}
+
+\begin{table}[t]
+\caption{Live B200 encrypted argmax on 695 logit rows (default table; 698/698
+pass under widened table). \emph{Valid}: within $0.0625$ logits of the maximum.}
+\label{tab:ties}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Logit vectors & Rows & Exact & Valid & Purity \\
+\midrule
+Planted 2- to 16-way ties & 150 & 133 & 150 & $2.0\times 10^{-6}$ \\
+Real FP32 (min gap 0.0117) & 122 & 122 & 122 & $2.2\times 10^{-6}$ \\
+Real BF16 (8 exact ties) & 423 & 423 & 423 & $3.0\times 10^{-6}$ \\
+\midrule
+Total & 695 & 678 & 695 & $3.0\times 10^{-6}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ties} exercises the argmax in server mode on 150 planted 2- to
+16-way ties and 545 real logit rows: 695/695 return a valid winner within
+$0.0625$ logits with purity $\le 3.0\times 10^{-6}$ and zero blends. Across
+all \LargeTotalCompact\ live generated tokens where compact and audited outputs
+were cross-checked, compact LWE decoding matched the selector 100\% bit-for-bit.
+
+\subsection{Comparison with Other Systems}
+\label{sec:eval-compare}
+
+\begin{table*}[t]
+\caption{Encrypted generative LLM systems and large-vocabulary argmax
+benchmarks (numbers as reported; hardware, context, and key models differ).}
+\label{tab:compare}
+\small
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lllrrcll@{}}
+\toprule
+System & Workload & Hardware & Prefill (128t) & Decode / Argmax & Rounds & Per-tenant keys & Availability \\
+\midrule
+AR-HE~\cite{arhe26}        & GPT-2 small    & 1$\times$ H100         & ---          & \SI{544}{s}/tok & 0 & --- & --- \\
+ROSETTA~\cite{rosetta26}   & Llama-3-8B     & 1$\times$ A100         & ---          & \SI{311}{s}/tok$^\dagger$ & 1/tok & --- & closed \\
+Cachemir~\cite{cachemir26} & Llama-3-8B     & 1$\times$ A100         & ---          & \SI{97}{s}/tok$^\dagger$ & 1/tok & --- & partial \\
+Sylph~\cite{sylph26}       & Llama-3-8B     & 8$\times$ RTX PRO 6000 & \SI{20}{s}   & \SI{18}{s}/tok$^\dagger$ & 1/tok & --- & closed \\
+Perseus~\cite{perseus26}   & Llama-3-8B     & 1$\times$ RTX PRO 6000 & \SI{54.8}{s} & 6.11--\SI{7.80}{s}/tok & 1/tok & per client & source avail. \\
+Bel-0~\cite{bel0}          & Llama-3.1-8B   & 8$\times$ B200         & \SI{4.8}{s}  & \SI{0.59}{s}/tok (1.7\tok) & 0 & shared preview ($\approx$\SI{45}{GB}) & closed \\
+\textbf{\sys (ours)}       & Llama-3.1-8B   & 1$\times$ B200         & \SI{86}{s}   & \textbf{\SI{0.946}{s}/tok (1.057\tok)} & \textbf{0} & \textbf{per client (\SI{7.70}{GB})} & source avail. \\
+\midrule
+NEXUS~\cite{nexus25}       & 128K argmax    & 4$\times$ A100         & --- & \SI{162.8}{s} (\SI{5.09}{s} amort.) & 0 & --- & open \\
+CutMax~\cite{cutmax25}     & 152K argmax    & 1$\times$ H100         & --- & \SI{4.61}{s} (continuous) & 0 & --- & open \\
+\textbf{\sys argmax}       & 128K argmax    & 1$\times$ B200         & --- & \textbf{\SI{0.269}{s} (tie-safe)} & \textbf{0} & \textbf{0 extra CKKS rots} & source avail. \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+\raggedright\footnotesize $^\dagger$Composed from per-block timings rather
+than full end-to-end encrypted execution.
+\end{table*}
+
+Table~\ref{tab:compare} situates \sys alongside prior systems without dividing
+Bel-0's 8-GPU latency by eight. Bel-0 leads substantially in 8-GPU raw decode
+(1.7 vs.\ 1.057\tok), batched prefill (\SI{4.8}{s} vs.\ \SI{86}{s}), prompt
+upload ($\approx$\SI{0.5}{MB} vs.\ \SI{320}{MiB}), and FP64 fidelity (0.028\%
+over 304K tokens vs.\ our \LargeFheFpNoGlitchPct\% over \LargeTokens\ tokens).
+Conversely, \sys demonstrates per-client-keyed, zero-round Llama-3.1-8B decode
+above 1.05\tok on a \emph{single} B200 (compared to Bel-0's Appendix Fig.~9
+estimate of $\approx 0.2$\tok/user for eight users sharing one B200) with
+$5.8\times$ smaller per-client evaluation keys (\SI{7.70}{GB} vs.\ $\approx$\SI{45}{GB}).
+Against academic 128K--152K argmax circuits, our hybrid argmax runs $17.1\times$
+faster than CutMax~\cite{cutmax25} while guaranteeing deterministic tie-breaking.

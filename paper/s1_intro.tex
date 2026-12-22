@@ -1,0 +1,151 @@
+\section{Introduction}
+\label{sec:intro}
+
+Organizations routinely send contracts, medical records, and proprietary source
+code to hosted language models, exposing plaintext prompts and outputs to the
+provider. Trusted execution environments narrow that trust to a hardware vendor,
+but recent DDR5 memory-bus interposer attacks have broken confidentiality on
+current Intel and AMD server platforms~\cite{teefail26,batteringram26}. Fully
+homomorphic encryption (FHE)~\cite{gentry09} eliminates the hardware assumption:
+an untrusted GPU server computes directly on ciphertexts and learns nothing
+beyond public metadata.
+
+For a decade FHE inference on billion-parameter language models was thought to
+be impractically slow, but GPU CKKS backends and KV-cached packing have rapidly
+closed the gap~\cite{cheddar26,fideslib25,cachemir26,sylph26,odin26,perseus26}.
+On Llama-3-8B, Cachemir generates a token in under \SI{100}{s}~\cite{cachemir26},
+Sylph in \SI{18}{s} on eight GPUs~\cite{sylph26}, and Perseus in \SI{7.8}{s} on
+one GPU~\cite{perseus26}. Belfort's closed-source Bel-0 preview reaches
+1.7\tok on eight NVIDIA B200 GPUs using a shared preview secret
+key~\cite{bel0}. Crossing one token per second on a \emph{single} GPU with
+\emph{per-client} keys and \emph{zero} client round-trips requires solving
+three coupled algorithmic and cryptographic problems.
+
+\para{Memory-bound full-ring decoding.} Porting Perseus to a single NVIDIA B200
+yields \SI{5.70}{s} per token (\SI{4.92}{s} at context 512). Profiling reveals
+that a single decode step executes 4.36 million length-65,536 NTTs and moves
+\SI{9.48}{TB} of logical memory traffic: 55.8\% in 214 bootstraps and 39.5\% in
+full-ring dense linear projections. Reaching one token per second on one GPU
+requires algorithmic redesigns that move batch-1 matrix-vector products out of
+the 65,536-degree ring and cut per-token bootstraps by more than $3\times$
+without degrading the accuracy of frozen pretrained weights.
+
+\para{Exact token selection and finite-domain safety.} Interactive decoders
+return megabytes of encrypted logits to the client at every step so the client
+can decrypt, pick the next token, and re-encrypt it. Closing the loop on the
+server requires a 128,256-way encrypted argmax whose output feeds straight back
+into the encrypted embedding table. Polynomial argmax
+circuits~\cite{nexus25,cutmax25} are continuous: on exact or near ties they
+produce blended weights, averaging unrelated embedding rows (which differ by
+1.04--14.06$\times$ in relative $L_2$ norm) and corrupting the KV cache.
+Furthermore, polynomial approximations operate over fixed finite domains: small
+evaluations miss rare vocabulary outliers whose standardized logits fall
+outside the approximation interval and trigger exponential polynomial blowup.
+
+\para{Output blowup and IND-CPA reaction boundaries.} Returning encrypted
+selectors or logits costs 5.0--8.05\,\si{MiB} per generated token, while
+naive hybrid CKKS/TFHE integration risks inflating per-client evaluation keys
+beyond single-GPU memory. Simultaneously, CKKS and PEGASUS-style CKKS-to-TFHE
+switching are IND-CPA secure, not \cpad
+secure~\cite{limicciancio21,cheon24exact,santato26}. Any externally visible
+client reaction to decrypted tokens—such as terminating a stream upon
+decrypting end-of-sequence or aborting on an out-of-range identifier—creates a
+key-recovery oracle~\cite{bian26reaction}.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=1.5pt, align=center, inner sep=3.5pt, minimum height=9mm, fill=white},
+  host/.style={draw, rounded corners=3pt, inner sep=7pt},
+  flow/.style={-{Latex[length=2mm]}, line width=0.65pt},
+  lab/.style={font=\scriptsize, align=center, inner sep=1.5pt}]
+% client process (3 rows, centered vertically)
+\node[box, fill=black!7, text width=33mm] (kg) {OS-random keygen\\$s$ ($a=b$), $\slwe$, $s_{\mathrm{br}}$};
+\node[box, below=5mm of kg, text width=33mm] (enc) {1-shot prompt encrypt\\seeded 5-row selectors};
+\node[box, below=5mm of enc, text width=33mm] (dec) {compact LWE decrypt\\17 bits/tok (\SI{0.65}{ms})};
+\begin{scope}[on background layer]
+\node[host, fit=(kg)(enc)(dec), fill=black!2.5,
+      label={[font=\footnotesize\bfseries, anchor=south west, inner sep=2pt]north west:Trusted CPU Client (all secrets)}] (client) {};
+\end{scope}
+% gpu server (aligned to client top and bottom)
+\node[box, right=56mm of kg, yshift=-2.5mm, text width=33mm] (emb) {encrypted 128K\\embedding lookup};
+\node[box, right=8mm of emb, fill=blue!6, text width=35mm] (dec32) {32-layer FHE decoder\\$\Ring{N}\!\to\!\Ring{D}$ + 66 lifts (\SI{676}{ms})};
+\node[box, below=11mm of dec32, fill=black!10, text width=35mm] (arg) {tie-safe 128K argmax\\28.6K CUDA graph (\SI{269}{ms})};
+\node[box, below=11mm of emb, text width=33mm] (out) {compact output buffer\\17 $\slwe$ bits/tok (\SI{57.2}{kB})};
+\begin{scope}[on background layer]
+\node[host, fit=(emb)(dec32)(arg)(out), minimum height=38.5mm, fill=black!2.5,
+      label={[font=\footnotesize\bfseries, anchor=south west, inner sep=2pt]north west:Untrusted GPU Server (1$\times$ B200, public keys only)}] (server) {};
+\end{scope}
+% internal arrows (clean orthogonal routing)
+\draw[flow] (emb) -- (dec32);
+\draw[flow] (dec32) -- node[lab, right, xshift=1pt] {2 logit\\pages} (arg);
+\draw[flow] (arg) -- node[lab, above=1pt] {17 bits} (out);
+\draw[flow] (arg.north) -- ++(0,4.2mm) -| node[lab, pos=0.25, above=0.5pt] {crisp one-hot (closed loop)} (emb.south);
+% strictly horizontal cross arrows
+\draw[flow, dashed] (client.east |- kg) -- node[lab, above=1.5pt] {\textcircled{\scriptsize 1} public evaluation keys, once (\SI{7.70}{GB})} (server.west |- kg);
+\draw[flow] (client.east |- enc) -- node[lab, above=1.5pt] {\textcircled{\scriptsize 2} encrypted prompt, one shot (\SI{2.50}{MiB}/tok)} (server.west |- enc);
+\draw[flow] (server.west |- dec) -- node[lab, above=1.5pt] {\textcircled{\scriptsize 3} compact encrypted token IDs (\SI{57.2}{kB}/tok)} (client.east |- dec);
+\node[lab, below=1.5pt] at ($(client.east |- dec)!0.5!(server.west |- dec)$) {0 client round-trips during generation};
+\end{tikzpicture}
+\caption{\sys separated client--server architecture on a single NVIDIA B200.
+All secret keys stay on the trusted CPU client. After a one-time \SI{7.70}{GB}
+public key setup and one-shot encrypted prompt upload, the GPU server runs all
+32 layers, tie-safe 128,256-way argmax, and encrypted embedding lookup in a
+closed loop with zero client round-trips, returning 17 compact binary LWE
+ciphertexts per generated token.}
+\label{fig:arch}
+\end{figure*}
+
+\para{Contributions.} We present \sys (Figure~\ref{fig:arch}), a strictly
+separated, zero-round FHE inference engine for frozen, unmodified
+Llama-3.1-8B-Instruct~\cite{llama3} on a single NVIDIA B200. Every result in
+this paper is measured directly on live GPU hardware. We make four
+contributions:
+
+\begin{itemize}
+\item \textbf{Algorithmic decoder acceleration to \SI{676.3}{ms/tok}}
+  (\S\ref{sec:decoder}). Guided by a B200 memory-traffic audit (\SI{9.48}{TB}
+  logical traffic, 214 bootstraps), we factor batch-1 dense projections into a
+  $16\times$ smaller subring ($D=4{,}096$, $d_{\mathrm{num}}=2$) with
+  late-conjugation BSGS and signed-orbit parity-zeroing, cutting dense
+  projections $25.2\times$ to under 4\% of layer cost with zero full-ring
+  rotations. Combined with a $214\to 66$-lift schedule and complex-doubled
+  8-stage attention, interactive decoding drops $7.0\times$ from \SI{4.92}{s}
+  to \SI{0.705}{s} while preserving plaintext BF16 fidelity.
+\item \textbf{Tie-safe hybrid 128,256-way argmax and compact output}
+  (\S\ref{sec:argmax}--\S\ref{sec:compact}). CKKS concentrates logits via
+  coefficient-0 global sums and power squaring; a short sequence of TFHE
+  programmable bootstraps then executes a $32^3\times 4$ discrete descent and
+  quarter tournament, producing a crisp one-hot selector
+  (purity $\le \LargeWorstPurity$) even on 16-way exact ties. Resident lifts
+  ($12\to 8$), direct single-PBS normalization, $k_\ell=2$ multi-LUT PBS, and a
+  28,643-node CUDA graph bring argmax from \SI{472.1}{ms} to \SI{268.9}{ms},
+  reaching \SI{945.65}{ms/tok} (1.057\tok) end-to-end. Linearly aggregating the
+  Stage-E indicators emits 17 binary LWE ciphertexts (\SI{57.2}{kB/tok},
+  $146.2\times$ smaller than audited transcripts) with zero new keys.
+\item \textbf{Finite-domain safety audit at scale} (\S\ref{sec:glitch}).
+  Scaling live FP64 evaluation to \LargeTokens\ autonomous tokens exposed
+  deterministic Chebyshev tail overflow on a rare vocabulary outlier (Llama-3.1
+  glitch token 82000, $z=-18.13$) despite pristine server logits. We eliminate
+  it at zero latency or VRAM cost by widening the startup polynomial interval
+  ($z\in[-30.0,+31.6]$, verified on 698 tie-stress rows, 256/256 live verbatim
+  FP64 tokens at 1.058\tok, and 26,240 pre-flight tokens) and bound every
+  remaining finite-domain constant in the circuit.
+\item \textbf{128-bit HE-Standard security and reaction-oracle analysis}
+  (\S\ref{sec:security}). Every active evaluation key meets 128-bit security
+  under the Homomorphic Encryption Standard / \code{BDGL16} sieving model
+  ($\ge 129.3$\,bits, and $\ge 133.5$\,bits under \code{MATZOV} for all TFHE
+  and subring keys, including upgrading subring keys from $d_{\mathrm{num}}=1$
+  to $d_{\mathrm{num}}=2$ to clear \code{MATZOV}); we also report the stricter
+  \code{ADPS16} Core-SVP lower bound ($95.2$\,bits on the inherited main ring).
+  Against an active server, we show that stopping early upon decrypting
+  end-of-sequence yields a 420-request key-recovery oracle, proving that
+  fixed-length generation is cryptographically necessary under IND-CPA.
+\end{itemize}
+
+\para{Scope and limitations.} Prompt prefill is sequential
+($\approx$\SI{86}{s} for 128 tokens), prompt upload is \SI{2.50}{MiB/tok},
+decoding is greedy, context is capped at 512 tokens (\SI{168.1}{GiB} peak
+arena VRAM), and Bel-0 remains faster on eight GPUs with batched prefill and a
+304K-token fidelity audit (\S\ref{sec:limits}).

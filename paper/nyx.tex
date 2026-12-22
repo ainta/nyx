@@ -1,0 +1,92 @@
+\documentclass[sigconf,nonacm,balance=false]{acmart}
+
+\settopmatter{printacmref=false,printccs=false,printfolios=true}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+\usepackage{xspace}
+\usepackage{siunitx}
+\sisetup{group-separator={,},group-minimum-digits=4,detect-all}
+\setlength{\emergencystretch}{2em}
+
+\newcommand{\sys}{\textsf{Nyx}\xspace}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\cpad}{IND-CPA\textsuperscript{D}\xspace}
+\newcommand{\slwe}{s_{\mathrm{lwe}}}
+\newcommand{\Ring}[1]{\mathcal{R}_{#1}}
+\newcommand{\softplus}{\operatorname{softplus}}
+\newcommand{\unwarp}{\operatorname{unwarp}}
+\makeatletter
+\newcommand{\para}{\@startsection{paragraph}{4}{\z@}{.5\baselineskip \@plus 2pt \@minus 1pt}{-0.5em}{\normalfont\normalsize\bfseries}}
+\makeatother
+\newcommand{\tok}{\,tok/s\xspace}
+
+\input{macros_results}
+
+\begin{document}
+
+\title[Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second]{Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second\\ for Frozen Llama-3.1-8B-Instruct on a Single GPU}
+
+\author{Sunghyeon Jo}
+\affiliation{%
+  \institution{QED}
+  \country{\texorpdfstring{\today}{}}
+}
+
+\begin{abstract}
+Fully homomorphic encryption (FHE) allows an untrusted GPU server to run a
+language model on a prompt it cannot read, without hardware trust assumptions.
+Yet non-interactive encrypted generation on a frozen 8-billion-parameter model
+has remained either interactive at every token or far below one token per
+second on a single GPU. We present \sys, a zero-round FHE inference engine for
+unmodified Llama-3.1-8B-Instruct on a single NVIDIA B200. Starting from a
+single-GPU Perseus baseline at \SI{5.70}{s} per token (214 bootstraps and
+\SI{9.48}{TB} of logical memory traffic per token), two algorithmic redesigns
+bring the 32-layer decoder down to \SI{676.3}{ms}: factoring batch-1 dense
+projections into a $16\times$ smaller subring ($D=4{,}096$, $d_{\mathrm{num}}=2$)
+with late-conjugation BSGS and signed-orbit parity-zeroing to eliminate
+full-ring rotations and end-chart singularities, and collapsing bootstrapping
+from 214 to 66 lifts per token while retaining full 8-stage attention. To close
+the generation loop with zero client round-trips, we pair CKKS concentration
+with a discrete TFHE programmable-bootstrap descent and quarter tournament
+captured in a single 28,643-node CUDA graph (\SI{268.9}{ms}), achieving
+\SI{945.65}{ms} per token (1.057\tok) end-to-end with client-held secret keys,
+\SI{7.70}{GB} of per-client public evaluation keys (zero extra CKKS rotations),
+and \SI{57.2}{kB} per generated token via zero-key-overhead 17-bit LWE output
+extraction ($146.2\times$ smaller than audited transcripts). Every evaluation
+key meets 128-bit security under the Homomorphic Encryption Standard
+(\code{BDGL16} $\ge 129.3$\,bits, and \code{MATZOV} $\ge 133.5$\,bits on all
+TFHE and subring keys), with the stricter asymptotic Core-SVP lower bound
+($95.2$\,bits on the inherited main ring) reported explicitly. Against an
+active server under IND-CPA, we show that stopping early upon decrypting
+end-of-sequence yields a 420-request key-recovery oracle, making fixed-length
+generation cryptographically necessary. Across 695 tie-stress rows (150 with
+planted ties) and \LargeTokens\ live FP64-audited tokens, \sys never blends a
+tie (purity $\le \LargeWorstPurity$) and matches plaintext BF16 fidelity;
+scaling to \LargeTokens\ tokens also uncovered deterministic Chebyshev tail
+overflow on a rare vocabulary outlier (token 82000, $z=-18.13$), which we
+eliminate at zero runtime cost by widening the polynomial interval.
+\end{abstract}
+
+\maketitle
+
+\input{s1_intro}
+\input{s2_background}
+\input{s3_overview}
+\input{s4_engine}
+\input{s5_security}
+\input{s6_eval}
+\input{s7_related}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\appendix
+\input{s8_appendix}
+
+\end{document}

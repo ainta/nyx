@@ -1,0 +1,314 @@
+\section{The \sys Engine}
+\label{sec:engine}
+
+The \sys engine consists of a GPU server binary and a separated CPU client
+binary built atop Perseus~\cite{perseus26}. Crossing one token per second on a
+single NVIDIA B200 without client round-trips requires solving two algorithmic
+problems: collapsing the memory traffic of the 32-layer transformer decoder
+(\S\ref{sec:decoder}) and replacing interactive logit decryption with a fast,
+tie-safe encrypted 128,256-way argmax and compact output wire
+(\S\ref{sec:argmax}--\S\ref{sec:compact}). Table~\ref{tab:algo-summary}
+summarizes how each algorithmic change reduces operation counts and latency.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=1.5pt, align=center, inner sep=2.5pt, minimum height=8.5mm, text width=27.5mm, fill=white},
+  sub/.style={box, fill=blue!6},
+  pbs/.style={box, fill=black!12},
+  flow/.style={-{Latex[length=2mm]}, line width=0.6pt},
+  lab/.style={font=\scriptsize, align=center, inner sep=1pt}]
+\node[box] (sel) {token selector\\one-hot, 2 CKKS pages};
+\node[box, right=6.5mm of sel] (emb) {embedding lookup\\(unified key $a=b$)};
+\node[sub, right=6.5mm of emb, text width=31mm] (dec) {32-layer FHE decoder\\$\Ring{N}\!\to\!\Ring{D}$ subring + 66 lifts};
+\node[box, right=6.5mm of dec] (head) {output head\\128,256 logits};
+\node[box, below=10.5mm of head] (A) {\textbf{A} lift, scale $\tfrac{1}{64}$\\4 real registers};
+\node[pbs, left=6.5mm of A] (B) {\textbf{B} standardize\\coeff-0 $\mu,\sigma$ by PBS};
+\node[box, left=6.5mm of B] (C) {\textbf{C} concentrate\\Chebyshev $\softplus^2$};
+\node[pbs, left=6.5mm of C] (D) {\textbf{D} amplify\\10 norm.\ squarings};
+\node[pbs, below=8.5mm of D, text width=33mm] (E) {\textbf{E} discrete descent\\$3\times 32$-way + 4-way};
+\node[box, right=6.5mm of E, text width=30mm] (out) {17 binary $\slwe$ bits\\(\SI{57.2}{kB}/tok to client)};
+\draw[flow] (sel) -- (emb);
+\draw[flow] (emb) -- (dec);
+\draw[flow] (dec) -- (head);
+\draw[flow] (head) -- (A);
+\draw[flow] (A) -- (B);
+\draw[flow] (B) -- (C);
+\draw[flow] (C) -- (D);
+\draw[flow] (D) -- (E);
+\draw[flow] (E) -- (out);
+\draw[flow] (E.west) -- ++(-8mm,0) |- node[lab, pos=0.25, left] {exact one-hot\\for next step} (sel.west);
+\draw[flow] ($(sel.north)+(0,4.5mm)$) -- node[lab, right, pos=0.25] {one-shot encrypted prompt} (sel.north);
+\node[lab, anchor=west] at ($(out.east)+(5mm,2.5mm)$) {\tikz{\node[draw, fill=blue!6, minimum width=3mm, minimum height=2.5mm, inner sep=0pt] {};} subring $\Ring{4096}$ linear projections};
+\node[lab, anchor=west] at ($(out.east)+(5mm,-2.5mm)$) {\tikz{\node[draw, fill=black!12, minimum width=3mm, minimum height=2.5mm, inner sep=0pt] {};} uses TFHE programmable bootstraps};
+\end{tikzpicture}
+\caption{One non-interactive decode step (\SI{945.65}{ms} steady-state on one
+B200). Top row: embedding lookup, 32-layer subring-factored 66-lift decoder,
+and vocabulary head (\SI{676.3}{ms}). Stages A--E: tie-safe hybrid CKKS/TFHE
+argmax captured as one 28,643-node CUDA graph (\SI{268.9}{ms}), feeding an
+exact encrypted one-hot selector into the next step and emitting 17 binary LWE
+token-ID bits.}
+\label{fig:step}
+\end{figure*}
+
+\subsection{Traffic Diagnosis and Decoder Redesign}
+\label{sec:decoder}
+
+\para{Hardware traffic diagnosis.} On an NVIDIA B200 (\SI{191.5}{GB} HBM3e,
+\SI{7.05}{TB/s} measured STREAM triad bandwidth), our initial port of Perseus
+took \SI{5.70}{s} per token with packed keys (\SI{4.92}{s} at context 512 with
+dense keys). Exact host-scheduler replay over one decode step recorded
+4,363,858 length-65,536 single-prime NTTs and \SI{9.48}{TB} of modeled logical
+read/write traffic. Two components accounted for 95.2\% of all traffic:
+\emph{bootstrapping} consumed 55.8\% (\SI{5.28}{TB} across 214 bootstraps per
+token, with sine evaluation alone emitting 1.13M NTTs), and \emph{full-ring
+linear projections plus key switching} consumed 39.5\% (\SI{3.74}{TB}, evaluating
+baby-step giant-step matrix products inside $\Ring{N}$ over 1.57M weight rows).
+Crossing 1\tok on one GPU therefore required moving batch-1 linear projections
+out of $\Ring{N}$ and cutting bootstraps by more than $3\times$.
+
+\para{Subring-factored real-linear projections ($\Ring{N}\to\Ring{D}$).}
+Standard diagonal BSGS~\cite{hs14} and encoder matrix schemes~\cite{thor25,moai25,nexus25}
+perform $\mathcal{O}(\sqrt{d})$ automorphisms inside $\Ring{N}$ ($N=65{,}536$).
+During batch-1 autoregressive decoding, however, activation vectors have period
+$bD \ll N$ ($d=4{,}096$ or SwiGLU intermediate $14{,}336$). Building on
+cyclotomic field switching~\cite{ghps12} and MLWE ring packing~\cite{hermes23},
+we factor all batch-1 dense projections (\code{QKV}, \code{O}, \code{Gate+Up},
+and \code{Down}) through a $16\times$ smaller evaluation subring
+$\Ring{D}=\mathbb{Z}[Y]/(Y^D+1)$ with $D=4{,}096$, $Y=X^{16}$, $T=N/D=16$, two
+26-bit primes $Q_{\mathrm{sub}}=q_A q_B$ (51.9\,bits), and a 2-digit
+($d_{\mathrm{num}}=2$) auxiliary prime $P_{\mathrm{sub}}=p_U$ (28.0\,bits,
+total 79.9\,bits, giving 174.6\,bits under \code{MATZOV}; \S\ref{sec:params}).
+
+Multiplying a periodic real parent ciphertext by a public $(1\pm i)$ mask folds
+each period-$bD$ vector into $b$ complex subring sections. Writing
+$a(X)=\sum_{j=0}^{T-1} a_j(Y) X^j$ and the parent secret
+$s(X)=\sum_{j=0}^{T-1} s_j(Y) X^j$, each residue section $r$ obeys the exact
+negacyclic convolution
+\begin{equation}
+  [a\cdot s]_r \;=\; \sum_{j=0}^{T-1} a_j(Y)\cdot Y^{\mathbf{1}[j>r]}\, s_{(r-j)\bmod T}(Y)
+  \quad \text{in }\Ring{D}.
+\end{equation}
+Precomputed client switching keys (\SI{46.1}{MB} total) transition directly
+into $\Ring{D}$ with \emph{zero $N=65{,}536$ rotations} and zero client-side
+weight preprocessing.
+
+Inside $\Ring{D}$, any real-linear map $y=Wx$ decomposes in complex slots
+$z_k\in\mathbb{C}^{D/2}$ into $\mathbb{C}$-linear and conjugate-linear
+diagonals with frozen weights $W$ and RMSNorm gains $\gamma$ folded offline.
+Two algebraic techniques make this numerically lossless and memory-compact:
+\begin{enumerate}
+\item \emph{Late-conjugation BSGS:} Grouping both Galois signs
+  ($\sigma_{5^{Bm}}$ and $\sigma_{-5^{Bm}}$) into the giant-step loop ensures
+  ordinary and conjugated branches experience identical baby-step key-switching
+  noise, eliminating a $47\times$ chart error blowup on the \code{Down}
+  projection ($24.9\% \to 0.53\%$ RMS, further tuned to $0.02\%\text{--}0.13\%$)
+  while amortizing modulus down-scaling once per output shard.
+\item \emph{Signed-orbit parity-zeroing ($u_0$-elimination):} Synthesizing
+  $2g$ real output tiles from $g$ complex shards over $2g$-th roots $\xi_h$
+  encounters an end-chart singularity at $u_0$, where
+  $\min|\operatorname{Im}(\xi_0^g)| \approx 3.83\times 10^{-4}$ amplifies
+  weights by roughly $2{,}600\times$. For the $4{,}096\to 28{,}672$
+  \code{Gate+Up} projection ($g=8$, 16 tiles of length 2,048), placing the 14
+  live tiles at indices $\{0..6,9..15\}$ and setting the two spare tiles to
+  exact negative parity sums
+  \begin{equation}
+    t_7 = -\!\!\!\sum_{m\in\{1,3,5,9,11,13,15\}}\!\!\! t_m, \qquad
+    t_8 = -\!\!\!\sum_{m\in\{0,2,4,6,10,12,14\}}\!\!\! t_m
+  \end{equation}
+  forces both the ordinary average and alternating average identically to zero,
+  vanishing $u_0\equiv 0$. All 28,672 outputs pack into exactly 7 complex
+  shards with well-conditioned 16-bit diagonals and zero weight duplication.
+\end{enumerate}
+Factorizing the $D=4{,}096=16^3$ NTT into three shared-memory radix-16 stages
+and striping sixteen 26-bit weight residues into thirteen 32-bit words cuts
+resident weight storage from 56 to \SI{45.5}{GiB} and speeds up MLP dense
+projections $25.2\times$ (\SI{27.94}{ms} $\to$ \SI{1.11}{ms/layer}). Across the
+integrated 32-layer decoder, linear projections fall below 4\% of layer cost.
+
+\para{Bootstrap collapse ($214\to 66$ lifts) and 8-stage attention.}
+With linear layers compressed, bootstrapping and attention nonlinearities
+dominate. We restructure the 32-layer schedule from 214 bootstraps down to
+\emph{66 real lifts per token}—two lifts per interior layer (31 \code{QKV}
+lifts plus 31 shorter raise-drop-5 \code{Gate+Up} lifts landing at limb 18)
+and four edge lifts at layers 0, 31, and the output head. Each attention block
+shares two query fields across 16 key and 32 value cache pages (\SI{19.94}{GB}
+for context 512), evaluates the centered softmax numerator as a single complex
+degree-31 polynomial followed by squaring and real-part extraction
+$2\operatorname{Re}(Z^2)$ (effective degree 62 at half the multiplications),
+computes the softmax reciprocal using bucketed sequence lengths rounded to
+multiples of 64, and prescales cached values at write time to eliminate all 32
+value-read rescales per layer. Interior RMSNorm evaluates degree-15 inverse
+square root in 7 relinearizations at depth 4, paired with degree-30 even
+SwiGLU.
+
+An important fidelity trade-off emerged during optimization: truncating the
+attention reciprocal from 8 stages to 7 stages on layers 5--31 saves only
+\SI{23.5}{ms/tok} (\SI{676.3}{ms} $\to$ \SI{652.8}{ms}), yet triples KL
+divergence on 511-token WikiText ($0.0037 \to 0.0110$) and inflates
+non-interactive BF16 KL divergence $4.4\text{--}5.5\times$ (dropping
+free-running agreement on 96 test tokens from 94.8\% to 59.4\%). Our production
+engine therefore retains full 8-stage attention across all 31 interior layers
+(\SI{676.3}{ms/tok}), achieving cleartext polynomial benchmarks of 9.582
+WikiText-2 perplexity, 82.15\% ARC-Easy, 53.75\% ARC-Challenge, 73.64\%
+WinoGrande, and 79.56\% HellaSwag with zero non-finite values.
+
+\subsection{Tie-Safe Hybrid 128,256-Way Argmax}
+\label{sec:argmax}
+
+\para{Why selection must be exact.} In non-interactive generation, two complex
+CKKS pages carry the 128,256 logits (with the remaining 2,816 slots padded),
+and the selected token's two-page one-hot \emph{selector} feeds directly back
+into the linear embedding lookup $h_0=E^\top e$ (Figure~\ref{fig:step}).
+Polynomial argmax circuits~\cite{cheoncompare20,phoenix22,nexus25,cutmax25} are
+continuous functions: when two logits tie, both receive weight $0.5$, yielding
+the average of two unrelated embedding rows. Across real near-tie pairs
+($\text{gap}<0.25$) in Llama-3.1-8B-Instruct, relative $L_2$ embedding distances
+span $1.04\text{--}14.06\times$ (median $1.26\times$). Exact and near ties are
+routine: 8 of 423 real BF16 logit vectors have exact $0.0$ ties, 7 of 122 FP32
+vectors have gaps $\le 0.05$ (minimum $0.0117$), and CKKS logits carry
+$\approx 0.05$ RMS noise. The selector must therefore resolve every input—even
+a 16-way exact tie—to a single crisp index.
+
+\para{Five-stage hybrid CKKS/TFHE argmax.} We let CKKS execute wide parallel
+arithmetic over all 128,256 slots and delegate every scalar normalizer and
+discrete tie-break to TFHE PBS. Crucially, every CKKS global sum avoids
+$\mathcal{O}(\log N)$ rotation trees by multiplying by a constant-one (or mask)
+plaintext and extracting coefficient~0 directly into a single LWE ciphertext.
+
+\emph{Stage A (lift and split):} The two logit pages are rescaled by $1/64$,
+bootstrapped, and split into four real 32,768-slot registers $X_0,\dots,X_3$,
+with the 2,816 padding slots shifted down by $u_{\mathrm{pad}}=-0.3$
+($-19.2$ logits).
+
+\emph{Stage B (standardize):} Two coefficient-0 extractions compute the global
+mean $\mu$ and variance $\sigma^2$; two scalar PBS lookups return $\mu$ and
+the normalized inverse standard deviation, mapping logits to standardized
+scores $z_i=(x_i-\mu)/\sigma$ and affine Chebyshev argument $\tau_i$.
+
+\emph{Stage C (concentrate):} A degree-19 Chebyshev polynomial evaluated via
+Paterson--Stockmeyer baby/giant steps applies $\softplus((z-3)/22)^2$,
+suppressing the vocabulary bulk while retaining top candidates.
+
+\emph{Stage D (amplify):} Ten rounds of $X_q \leftarrow (c\cdot X_q)^2$ sharpen
+the distribution, as in power-softmax~\cite{powersoftmax24,cutmax25}. Each
+round extracts $S_2=\sum_{q,j} X_{q,j}^2$ via coefficient~0. Rounds 0--4 use a
+wide-range 18-threshold window count ($k\in\{0,\dots,18\}$, discrete levels
+spaced $0.10$ apart) followed by a $k_\ell=2$ multi-LUT PBS to select a power
+of $\sqrt{2}$. Once five rounds confine $S_2\in[0.013,0.64]$ (covering 16-way
+ties through unique winners), rounds 5--9 switch to a single direct PBS
+computing $\sqrt{0.78/S_2}$ (clamped to $[0.5,7.5]$).
+
+\emph{Stage E (discrete $32^3\times 4$ descent and quarter tournament):}
+Stages A--D still blend ties; Stage~E breaks them deterministically. Factor a
+slot index as $(q,c_0,c_1,c_2)$ with quarter $q\in\{0..3\}$ and three 5-bit
+digits $c_\ell\in\{0..31\}$. Collapsing quarters into $v=\sum_q X_q$, for each
+digit $\ell\in\{0,1,2\}$ the engine extracts 32 class masses $m_0,\dots,m_{31}$
+via a single masked coefficient-0 multiplication, evaluates one $k_\ell=2$
+multi-LUT PBS per class to obtain binary active ($f_c=[m_c\ge 0.06]$) and
+dominant ($g_c=[m_c\ge 0.85]$) flags, and computes a linear prefix-priority
+score
+\begin{equation}
+  \mathrm{score}_c = 12\,g_c + f_c - w_c - E_c - 6\sum_{j=0}^{31} g_j - \tfrac{1}{2},
+\end{equation}
+where $w_c$ and $E_c$ are exclusive prefix-any flags within and across groups
+of 8 classes. A threshold PBS yields a unique one-hot native LWE indicator
+$h_0^{(\ell)},\dots,h_{31}^{(\ell)}$ choosing the dominant class if one exists,
+else the first active class in index order. Repacking $h^{(\ell)}$ into a CKKS
+mask, polishing twice with $t\mapsto t^2(3-2t)$, and masking $v$ narrows the
+survivors to one slot index across up to four quarters. A batched 6-way
+pairwise PBS tournament on the four masked quarter masses produces one-hot
+quarter indicators $u_0,\dots,u_3$; repacking $e_q=u_q\cdot W$ at limb 4 closes
+the loop for the next step.
+
+\para{Lossless argmax acceleration (\SI{472.1}{ms} $\to$ \SI{268.9}{ms}).}
+Four algorithmic and systems optimizations cut argmax latency $1.76\times$
+without altering mathematical fidelity: (1) replacing generic lifts with the
+decoder's resident bootstrapping tables (using a dedicated spare buffer to
+avoid graph aliasing) cuts real argmax lifts from 12 to 8; (2) direct
+single-PBS normalization in rounds 5--9 replaces four PBS calls and a rotation
+per round with one lookup and skips Stage-E's first renormalization;
+(3) $k_\ell=2$ multi-LUT interleaved PBS halves 64 class lookups to 32 per
+level, removing 8 PBS passes per token; and (4) capturing the entire integrated
+argmax—every CKKS op, lift, TFHE switch, PBS, and output key-switch—into a
+single \emph{28,643-node CUDA graph} removes launch overhead and guarantees
+data-independent execution time.
+
+\subsection{Compact Output, Unified Keying, and Speedup Summary}
+\label{sec:compact}
+\label{sec:keys}
+
+\para{Zero-key-overhead compact 17-bit output.} Returning encrypted selectors
+costs \SI{5.00}{MiB/tok} (\SI{8.05}{MiB/tok} with audited logits). Because
+Stage~E already holds exact native one-hot LWE indicators $h_c^{(\ell)}$ and
+$u_q$, the server homomorphically sums them into 17 binary token-ID bits,
+\begin{equation}
+  \mathsf{bit}_{5\ell+b} = \!\!\sum_{c:(c\gg b)\& 1=1}\!\! h_c^{(\ell)},
+  \quad \mathsf{bit}_{15}=u_1+u_3,
+  \quad \mathsf{bit}_{16}=u_2+u_3,
+\end{equation}
+and key-switches all 17 ciphertexts via the \emph{existing} TFHE chain key
+($s_{\mathrm{br}}\to\slwe$) inside the argmax CUDA graph. Output size drops
+$146.2\times$ to $17\times 841\times 4 = 57{,}188$\,bytes per token
+(\SI{1.75}{MiB} for 32 tokens) with zero new evaluation keys. The client
+decrypts in \SI{0.65}{ms/tok} via 17 inner products mod $p_0$, applies
+$\unwarp(\cdot,3)$, thresholds at $0.5$, and inverts the StC bit-reversal
+bijection $\mathrm{slot}=(\operatorname{rev}_{15}(k)+1)\bmod 32{,}768$ to
+recover $\mathrm{tok}=32{,}768\,q+\mathrm{slot}$.
+
+\para{Unified client keying (\SI{7.70}{GB}).} The client generates all secrets
+from OS entropy (using a local client-side helper during startup to synthesize
+subring switching keys) and exports only public evaluation keys
+(Table~\ref{tab:keys}); the server binary links a non-functional decryption
+stub. Unifying the embedding-lookup and decoder CKKS secrets ($a=b$) eliminates
+any $b\to a$ switching key, and auditing the argmax rotation set confirms all
+48 argmax rotations are a strict subset of the decoder's 71 rotation keys
+(adding zero CKKS rotation keys). Prompt tokens are encrypted on CPU via
+precomputed unit basis elements and NTT-domain Galois lane permutations over
+seeded blank pages (\SI{2.50}{MiB} per token), enforcing a single-BOS
+invariant (omitting the public leading BOS token prevents abnormal early-layer
+activation norms).
+
+\begin{table}[t]
+\caption{Algorithmic speedup attribution on one NVIDIA B200 for frozen
+Llama-3.1-8B-Instruct (context 512).}
+\label{tab:algo-summary}
+\small
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.39\columnwidth}>{\raggedright\arraybackslash}p{0.36\columnwidth}r@{}}
+\toprule
+Algorithmic change & Complexity / op reduction & Latency \\
+\midrule
+B200 Perseus baseline & 214 lifts, 4.36M NTTs, 9.48\,TB & \SI{4919}{ms} \\
+Cached weights, seeded entry & Eliminates online weight transforms & \SI{2870}{ms} \\
+Subring $\Ring{N}\!\to\!\Ring{D}$ + $u_0$-elim. & 0 full-ring rots in MLP/QKV ($25.2\times$) & \SI{1363}{ms} \\
+66-lift collapse + floor-64 attn & $214\!\to\!66$ lifts; deg-62 doubling & \SI{705}{ms} \\
+\midrule
++ Hybrid 128K argmax (v1) & 0 client rounds; 12 lifts, 472\,ms & \SI{1128}{ms} \\
++ 8-stage, resident lifts, $\mathsf{tv}_{13}$ & $12\!\to\!8$ argmax lifts; 57\,kB wire & \SI{975}{ms} \\
++ $k_\ell\!=\!2$ MLUT + 28.6K graph & $-8$ PBS passes; 268.9\,ms argmax & \textbf{\SI{946}{ms}} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Public evaluation keys of one client (\SI{7.70}{GB} total, generated
+in \SI{13.97}{s} on 12 CPU threads; zero extra CKKS rotations for argmax).}
+\label{tab:keys}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Key material & Size (MB) \\
+\midrule
+CKKS main set (71 rots, relin, conj, sparse encaps) & 4,348.1 \\
+Direct first-stage bootstrapping rotation table & 2,566.9 \\
+Embedding lookup (5 rots, conj; removable under $a=b$) & 352.3 \\
+TFHE bridge (ring switch, KSK, chain, BSK, repack) & 268.7 \\
+Automorphism bridge on bottom limbs & 113.2 \\
+Subring projection and bank switch keys ($d_{\mathrm{num}}=2$) & 46.1 \\
+\midrule
+Total (7,695,529,455 bytes / \SI{7.17}{GiB}) & 7,695.5 \\
+\bottomrule
+\end{tabular}
+\end{table}

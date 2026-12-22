@@ -1,0 +1,40 @@
+# Runtime staging, builds, and evaluation artifacts
+work/
+build/
+target/
+dist/
+*.egg-info/
+
+# Cryptographic keys, secrets, and model weights (never commit)
+*.sk
+*.pem
+*.key
+*.keys
+*.bank
+*.safetensors
+*.f32
+*.f64
+*.c64
+*.c128
+secret.bin
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+
+# LaTeX intermediates (keep paper/nyx.pdf and paper/fig_*.pdf tracked)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc

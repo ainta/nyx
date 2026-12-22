@@ -1,0 +1,113 @@
+--- a/src/server/ni_server_opt.rs
++++ b/src/server/ni_server_opt.rs
+@@ -2137,6 +2137,7 @@
+         "config":"t1full","security":"unverified","secret_on_server":false,"layers":32,"mlps":32,"head":true,
+         "lookup_B":2u64*4096*65536*10*4,"head_B":2u64*4096*65536*3*4,"slots":slots,
+         "gu_QKV_B_each":mem[2],"o_B_each":metrics[3],"o_reference_B_each":metrics[2],"out":std::env::var("T1_OUT")?,"preparation_layer_s":layer_s,"preparation_o_s":dw_load_s});
++    let mut setup=setup;setup["protocol"]=json!(2);   // engine protocol v2: wire mode 4 (streaming + cancel) is available
+     std::fs::write("setup.json",setup.to_string())?;
+     println!("READY {ready_s:.3} s used {}",room[1]-room[0]);
+     let reduction_mode=std::env::var("T1_REDUCE")?.parse::<u8>()?;
+@@ -2805,6 +2806,18 @@
+         let trials=(cfg[0]&0xffff_ffff)as usize;let samples=cfg[1]as usize;
+         assert!(trials>0&&trials<=64&&(ni||(samples>0&&samples<=511)));
+         let mut done_steps=0usize;
++        // engine protocol v2 (mode 4): compact replies written step by step; a lost peer cancels the trial and the
++        // engine keeps serving. Modes 0..=3 never take any of the v2 branches.
++        let stream_v2=ni_mode==4;
++        let mut gone=false;
++        if stream_v2{
++            let _=wire.set_write_timeout(Some(std::time::Duration::from_secs(30)));
++            let _=wire.set_read_timeout(Some(std::time::Duration::from_secs(120)));
++        }
++        macro_rules! v2io{($e:expr)=>{match $e{Ok(v)=>v,Err(e)=>{
++            if stream_v2{println!("[ni] v2: connection lost before the trial started ({e}); serving the next connection");gone=true;break;}
++            else{return Err(e.into());}
++        }}}}
+         for trial in 0..trials{
+             let reset=Instant::now();
+             for (live,orig)in caches.iter_mut().flatten().zip(cold.iter().flatten()){
+@@ -2813,17 +2826,32 @@
+             }
+             ex.compute.sync()?;
+             println!("reset {trial} {} ms",reset.elapsed().as_secs_f64()*1e3);
+-            wire.write_all(&32u64.to_le_bytes())?;
+-            let (plen,gen)=if ni{let mut h=[0u64;2];wire.read_exact(buf(&mut h))?;(h[0]as usize,h[1]as usize)}else{(usize::MAX,0)};
++            v2io!(wire.write_all(&32u64.to_le_bytes()));
++            let (plen,gen)=if ni{let mut h=[0u64;2];v2io!(wire.read_exact(buf(&mut h)));(h[0]as usize,h[1]as usize)}else{(usize::MAX,0)};
+             let samples=if ni{assert!(plen>=1&&gen>=1&&plen+gen-1<=511);plen+gen-1}else{samples};
+             if ni{
+-                ni_in.clear();ni_in.resize(plen*(80+10*n),0);wire.read_exact(buf(&mut ni_in[..]))?;
++                ni_in.clear();ni_in.resize(plen*(80+10*n),0);v2io!(wire.read_exact(buf(&mut ni_in[..])));
+                 ni_out.clear();ni_hdrs.clear();ni_arg_ms.clear();
+                 println!("[ni] trial {trial}: prompt {plen} tokens ({} B up), {gen} autonomous tokens",ni_in.len()*4+16);
+             }
+             let trial_t=Instant::now();
+             for length in 2..=samples+1{
+                 let j=length-2;
++                if stream_v2&&num>=2{
++                    // v2 cancel point: a step boundary once both decoder graphs exist (the two capture steps always finish).
++                    // The client sends nothing mid-trial, so EOF, stray data or a socket error all mean the peer is gone.
++                    if !gone{
++                        unsafe extern "C"{fn recv(fd:i32,buf:*mut c_void,len:usize,flags:i32)->isize;}
++                        let mut probe=0u8;
++                        let r=unsafe{recv(std::os::unix::io::AsRawFd::as_raw_fd(&wire),(&mut probe as *mut u8).cast(),1,0x02|0x40)}; // MSG_PEEK|MSG_DONTWAIT
++                        if r>=0||!matches!(std::io::Error::last_os_error().kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::Interrupted){gone=true;}
++                    }
++                    if gone{
++                        ex.compute.sync()?;
++                        println!("[ni] v2: trial {trial} cancelled by the peer after {j} of {samples} steps");
++                        break;
++                    }
++                }
+                 let creating=num==1;
+                 let replaying=num>=2;
+                 let server_made=ni&&j>=plen;   // this step's input token is the server's own encrypted selector
+@@ -4675,7 +4703,7 @@
+                     }
+                     arg_ev1.record(&ex.compute)?;
+                     ni_arg_total+=1;
+-                    if ni_mode==2||ni_mode==3{
++                    if ni_mode==2||ni_mode==3||ni_mode==4{
+                         let cbits=ts.download_lwe(&ex.compute,17)?;
+                         if ni_mode==3{
+                             for p in 0..2usize{for part in 0..2usize{
+@@ -4704,7 +4732,16 @@
+                 let reply_timer=Instant::now();
+                 if ni{
+                     ni_hdrs.push(hdr);
+-                    if a_run && ni_mode!=2{ni_out.extend_from_slice(answer);}
++                    if stream_v2{
++                        // ni_out holds exactly this step's 17 token ciphertexts (empty for a prefill step)
++                        if !gone{
++                            if let Err(e)=wire.write_all(bytes(&hdr)).and_then(|_|wire.write_all(bytes(&ni_out[..]))){
++                                println!("[ni] v2: reply write failed at length {length} ({e}); cancelling at the next step boundary");
++                                gone=true;
++                            }
++                        }
++                        ni_out.clear();
++                    }else if a_run && ni_mode!=2{ni_out.extend_from_slice(answer);}
+                 }else{wire.write_all(bytes(&hdr))?;wire.write_all(bytes(answer))?;}
+                 let reply_ns=reply_timer.elapsed().as_nanos();
+                 println!("t1 reply_ns {num} {length} {info_ns} {reply_ns}");
+@@ -4712,7 +4749,10 @@
+                 assert_eq!(row_updates,32*num);assert_eq!(position_updates,num);
+                 if j<4||length%16==0{println!("n {length} graph {flag} gpu {gpu_ms:.3} wall {server_ms:.3} bytes {}",room[1]-room[0]);}
+             }
+-            if ni{
++            if stream_v2{
++                println!("[ni] v2 trial {trial}: {} decoder steps, {} encrypted argmaxes in {:.3} s, streamed{}",ni_hdrs.len(),ni_arg_ms.len(),trial_t.elapsed().as_secs_f64(),if gone{" (cancelled)"}else{""});
++                if gone{break;}
++            }else if ni{
+                 println!("[ni] trial {trial}: {} decoder steps, {} encrypted argmaxes in {:.3} s (mean argmax {:.1} ms); transcript {} B down",ni_hdrs.len(),ni_arg_ms.len(),trial_t.elapsed().as_secs_f64(),ni_arg_ms.iter().sum::<f64>()/ni_arg_ms.len().max(1) as f64,ni_hdrs.len()*40+ni_out.len()*4+8);
+                 wire.write_all(&(ni_hdrs.len() as u64).to_le_bytes())?;
+                 wire.write_all(bytes(&ni_hdrs[..]))?;
+@@ -4720,7 +4760,7 @@
+             }
+         }
+         let count=if ni{done_steps as u64}else{(trials*samples)as u64};
+-        wire.write_all(&count.to_le_bytes())?;
++        if stream_v2{if !gone{let _=wire.write_all(&count.to_le_bytes());}}else{wire.write_all(&count.to_le_bytes())?;}
+         unsafe extern "C"{fn t1em_resident_count(k:i32)->u64;}
+         let resident=(0..9).map(|k|unsafe{t1em_resident_count(k)}).collect::<Vec<_>>();
+         println!("resident {resident:?}");

@@ -1,0 +1,87 @@
+\section{Limitations}
+\label{sec:limits}
+
+\para{Sequential prefill and prompt upload.} Production prefill runs
+sequentially at $\approx$\SI{676}{ms} per prompt token (\SI{86}{s} for 128
+tokens), and prompt upload costs \SI{2.50}{MiB} per token (\SI{320}{MiB} for
+128 tokens). An unintegrated single-layer batched-prefill prototype on one
+B200—combining $d_{\mathrm{num}}=2$ INT8 Tensor Core subring projections
+(\SI{32.7}{ms/layer}), ciphertext-ciphertext attention, and GQA-merged
+bootstrapping—measured \SI{878.2}{ms/layer} core (plus \SI{130.7}{ms/layer}
+microbenchmarked add-ons), projecting $\approx 31\text{--}\SI{33}{s}$ for 32
+layers at \SI{114.4}{GiB} peak VRAM. Integrating 32-layer batched prefill and
+compressed LWE/RLWE prompt unpacking is our highest-priority next step.
+
+\para{Scope, memory, and multi-tenancy.} \sys currently targets frozen
+Llama-3.1-8B-Instruct with greedy decoding and a 512-token context
+(\SI{168.1}{GiB} peak VRAM). Serving other models requires range calibration
+and table export; supporting sampling requires encrypted
+randomness~\cite{cutmax25,hyperion26}; and switching a single GPU between
+clients' \SI{7.70}{GB} evaluation keys currently requires a \SI{66.9}{s}
+engine restart.
+
+\para{Security and evaluation scope.} Confidentiality is IND-CPA at 128 bits
+under HE-Standard / \code{BDGL16} (95.2\,bits under asymptotic \code{ADPS16}
+Core-SVP for Perseus's main ring), with no computational integrity. Decrypted
+outputs must remain with the client, and the prototype client's out-of-range
+assertion must be converted to a local error before facing an active server.
+Our large-scale FP64 audit currently spans \LargeTokens\ tokens under the
+default table (with the 25,600-token widened-table sweep in progress), still
+smaller than Bel-0's 304K-token audit.
+
+\section{Related Work}
+\label{sec:related}
+
+\para{Private transformer and LLM inference.} Interactive HE+MPC
+protocols~\cite{iron22,bolt24,bumblebee25,sigma24,cryptogen26} incur gigabytes
+of multi-round online communication per forward pass. Non-interactive CKKS
+inference began on encoder models with NEXUS~\cite{nexus25}, THOR~\cite{thor25},
+MOAI~\cite{moai25}, Powerformer~\cite{powerformer25}, and
+Euston~\cite{euston26}, while several efforts retrain models with
+encryption-friendly activations~\cite{rho25,powersoftmax24}. For frozen 8B
+decoders, Cachemir~\cite{cachemir26} introduced KV-cached packing,
+ROSETTA~\cite{rosetta26} paired CKKS linear layers with TFHE nonlinearities,
+Sylph~\cite{sylph26} scaled multi-GPU prefill, Odin~\cite{odin26} released an
+open end-to-end H100 implementation, CKKStream~\cite{ckkstream26} streamed
+quantized weights on consumer GPUs, Cerium~\cite{cerium26} and
+TurboFHE~\cite{turbofhe26} scaled across multiple GPUs, and
+Perseus~\cite{perseus26} reached 6.11--\SI{7.80}{s}/tok interactive decode on
+one GPU. Building on cyclotomic field switching~\cite{ghps12}, MLWE
+packing~\cite{hermes23}, and Perseus's backend, \sys pushes single-GPU decode
+past 1.05\tok \emph{non-interactively}. Complementary GPU
+primitives—Cheddar~\cite{cheddar26}, FIDESlib~\cite{fideslib25}, sub-10\,ms
+bootstrapping~\cite{tenms26}, GPU functional bootstrapping~\cite{gpufbt26},
+and TIGER~\cite{tiger26}—provide further headroom.
+
+\para{Encrypted argmax and scheme switching.} Polynomial comparison
+trees~\cite{cheoncompare20,phoenix22,nexus25} and SIMD sorting~\cite{ranking25}
+scale poorly to 128K vocabularies; CutMax~\cite{cutmax25} reaches \SI{4.61}{s}
+on 152K logits via power standardization but remains continuous on ties.
+AR-HE~\cite{arhe26} closed the generation loop on GPT-2 small at
+\SI{544}{s/tok}, and Bel-0~\cite{bel0} demonstrated closed-source 8-GPU
+Llama-3.1-8B serving at 1.7\tok. Using CHIMERA/PEGASUS
+switching~\cite{chimera20,pegasus21} strictly for scalar normalizers and
+Stage-E discrete decisions yields tie-safe 128K argmax in \SI{268.9}{ms}.
+CKKS bit-level and functional bootstrapping~\cite{bitsckks24,funcboot25,bleach24}
+could eventually replace TFHE in Stage~E and remove scheme switching from the
+security argument.
+
+\para{FHE deployment security.} The \cpad
+literature~\cite{limicciancio21,lmss22,cheon24exact,checri24,guo24,appaware24,santato26,sok26}
+and reaction attacks~\cite{chaturvedi24,bian26reaction} establish that client
+protocol behaviour determines whether IND-CPA holds in practice, complementing
+plaintext LLM side-channel work~\cite{weiss24,carlini24timing,whisperleak25}
+and recent TEE interposer breaks~\cite{teefail26,batteringram26,applepcc24}.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Encrypted autoregressive generation on a frozen 8-billion-parameter language
+model now exceeds one token per second on a single GPU with zero client
+round-trips, per-client keys, and 128-bit HE-Standard security. \sys achieves
+this through subring-factored linear projections and $214\to 66$ bootstrap
+collapse to break HBM bandwidth walls; tie-safe hybrid CKKS/TFHE argmax with
+zero-key-overhead 17-bit LWE output extraction to close the autoregressive
+loop cleanly; systematic finite-domain safety auditing that caught and fixed
+deterministic glitch-token Chebyshev overflow at zero cost; and fixed-length
+execution to deny active servers an early-stopping key-recovery oracle.

@@ -1,0 +1,135 @@
+\section{Security Analysis}
+\label{sec:security}
+
+We analyze cryptographic parameter strength (\S\ref{sec:params}), end-to-end
+noise margins (\S\ref{sec:margins}), passive metadata exposure
+(\S\ref{sec:passive}), and active reaction-attack oracles (\S\ref{sec:reaction}).
+
+\subsection{128-Bit Parameter Security and Cost Models}
+\label{sec:params}
+
+\begin{table}[t]
+\caption{Lattice-estimator~\cite{aps15} security of every public evaluation key
+component (in bits) under three standard cost models: \code{BDGL16}
+sieving~\cite{bdgl16}, \code{MATZOV} dual~\cite{matzov22}, and asymptotic
+\code{ADPS16} Core-SVP~\cite{adps16}. All active keys clear 128-bit
+HE-Standard security.}
+\label{tab:params}
+\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lrrlrrr@{}}
+\toprule
+Component & $n$ & $\log_2 q$ & Secret & BDGL & MATZOV & Core \\
+\midrule
+CKKS main ring          & 65,536 & 1,730 & ternary   & 129.3 & $\ge 128^*$ & 95.2 \\
+CKKS bottom sparse      & 65,536 & 308   & sparse 32 & \multicolumn{3}{c}{MITM 213.2} \\
+Subring proj.\ ($d_{\mathrm{num}}{=}2$) & 4,096 & 80 & ternary & 178.5 & 174.6 & 148.3 \\
+TFHE LWE key switch     & 840    & 28    & binary    & 135.9 & 133.5 & 114.5 \\
+TFHE ring switch        & 2,048  & 28    & ternary   & 261.5 & 254.6 & 241.2 \\
+TFHE bootstrapping key  & 2,048  & 52    & ternary   & 140.8 & 138.6 & 111.5 \\
+TFHE repacking cols     & 2,048  & 53    & ternary   & 156.9 & 154.2 & 128.8 \\
+\midrule
+\emph{Rejected: subring $d_{\mathrm{num}}{=}1$} & 4,096 & 108 & ternary & 128.5 & \emph{126.9} & 96.9 \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+\raggedright\footnotesize $^*$Main ring meets the Homomorphic Encryption
+Standard 128-bit cap ($\log_2(QP)=1{,}730 \le 1{,}747$; \code{BDGL16} primal
+129.3\,b, dual 130.4\,b). Bottom-limb automorphism bridge and large-ring
+repacking exceed 200\,bits in every model.
+\end{table}
+
+We audited every lattice instance in \sys using the Lattice
+Estimator~\cite{aps15} (Table~\ref{tab:params}). Under the Homomorphic
+Encryption Standard~\cite{hestandard18} and \code{BDGL16} sieving cost
+model~\cite{bdgl16}, \emph{every active component achieves at least 128-bit
+security}: the binding instance is Perseus's inherited \code{n32sph} CKKS main
+ring at \textbf{129.3\,bits} (\code{BDGL16} primal; 130.4\,bits dual, with
+$\log_2(QP)=1{,}730.0 \le 1{,}747$), while every TFHE and subring key clears
+\textbf{133.5\,bits} under both \code{BDGL16} and \code{MATZOV}~\cite{matzov22}.
+
+Notably, this audit caught and eliminated a borderline subring parameter set:
+an initial single-digit ($d_{\mathrm{num}}=1$, $\log_2(QP)=108$) subring
+prototype passed \code{BDGL16} (128.5\,bits) but \emph{failed} \code{MATZOV} at
+126.9\,bits (bottom row of Table~\ref{tab:params}). Upgrading to
+$d_{\mathrm{num}}=2$ ($\log_2(QP)=80$) raised subring security to 174.6\,bits
+\code{MATZOV} / 178.5\,bits \code{BDGL16} without changing $D=4{,}096$.
+
+We also report the stricter asymptotic \code{ADPS16} Core-SVP lower
+bound~\cite{adps16}, which drops polynomial and memory overheads: under
+Core-SVP, Perseus's \code{n32sph} main ring scores 95.2\,bits (and TFHE
+BSK/LWE score 111.5 and 114.5\,bits). Deployments requiring $\ge 128$\,bits of
+Core-SVP would need fewer modulus levels or a larger ring~\cite{secguidelines24}.
+The sparse bottom secret ($h=32$) is confined to a 308-bit modulus with
+wide-error shift $t=181$ via sparse-secret encapsulation~\cite{bossuat22},
+where lattice attacks are infeasible and combinatorial MITM costs 213.2\,bits
+(dense-key subring encapsulation~\cite{ma25} offers a drop-in future upgrade).
+As in all bootstrapped FHE, evaluation keys assume circular security.
+
+\subsection{End-to-End Noise Margins}
+\label{sec:margins}
+
+Discrete decision exactness rests on wide noise margins. After CKKS-to-LWE
+switching, PBS inputs carry $\sigma_m\approx 6.0\times 10^{-3}$ in torus units
+against half-margins of $0.05$ in \code{wide\_norm} ($8.3\sigma$, failure
+probability $\approx 10^{-16}$ per lookup), $0.045$ in Stage-E class flags
+($>7.5\sigma$), and $0.125$ in the quarter tournament ($>20\sigma$). Two cubic
+polishing steps compress PBS noise ($\sigma\approx 3.5\times 10^{-4}$) to
+$(3.5\times 10^{-4})^4\approx 1.5\times 10^{-14}$, yielding empirical one-hot
+purity $\le \LargeWorstPurity$. The 17 compact output bits decode against
+threshold $0.5$ with worst observed error $\LargeWorstBitErr$
+($>29\times$ margin), giving \LargeTotalCompact/\LargeTotalCompact\ (100\%)
+bit-exact decoding with zero flipped bits across all live B200 runs.
+
+These margins protect the discrete stages only. Upstream CKKS logits carry
+$\approx 0.05$ RMS error, so near-tied token flips correlate with encryption
+noise. Because an adversary who knows a prompt and observes its decrypted
+output holds evidence outside IND-CPA~\cite{limicciancio21,cheon24exact},
+decrypted outputs must remain with the client.
+
+\subsection{Passive Server View}
+\label{sec:passive}
+
+Under IND-CPA, A1's view is simulatable from public metadata $(p,g)$. Unlike
+plaintext LLM services that leak token lengths via packet sizes~\cite{weiss24}
+and prompt topics via timing~\cite{carlini24timing,whisperleak25}, every prompt
+token here is exactly 2,621,760\,bytes, every output token is 57,188\,bytes,
+and every step replays fixed CUDA graphs. Because \sys always runs all $g$
+requested decode steps and returns the output in one shot, not even the true
+answer length is revealed to the server.
+
+\subsection{Active Reactions: Why Fixed-Length Execution Matters}
+\label{sec:reaction}
+
+IND-CPA holds only while the client's externally visible behaviour is
+independent of decrypted values (\S\ref{sec:bg-cpad}). Two protocol-level
+reaction channels arise in non-interactive FHE LLM inference.
+
+\para{Early end-of-sequence stopping is a 420-request key-recovery oracle.}
+Suppose a streaming deployment allows the client to cancel generation as soon
+as it decrypts an end-of-sequence (EOS) token. Active adversary A2 replaces the
+17 LWE ciphertexts of an output token with crafted ciphertexts: 16 are trivial
+zero-mask ciphertexts decrypting under any key to bits of an EOS token ID,
+while the 17th sets its mask to a scaled $j$-th unit vector and body chosen so
+it decrypts to the final EOS bit if and only if bit $j$ of $\slwe$ equals 1.
+Because the client keeps reading until the first EOS token, one request tests
+consecutive key bits up to the first `1' bit—recovering 2 bits per request in
+expectation, or the entire 840-bit binary key $\slwe$ in roughly 420 requests.
+With $\slwe$, A2 decrypts every past and future output token for that client.
+This reaction attack~\cite{hall99,chaturvedi24,bian26reaction} needs no noise
+analysis and proves that fixed-length generation (running all $g$ steps and
+truncating locally) is a cryptographic requirement under IND-CPA, not merely a
+length-hiding preference.
+
+\para{Residual one-bit abort channel and path to \cpad.} Seventeen bits address
+131,072 identifiers while Llama-3.1 has 128,256 tokens, and the prototype Rust
+client asserts $\mathrm{tok}<128{,}256$. A2 can craft a reply that trips this
+assertion iff a chosen bit of $\slwe$ is set. Because exiting destroys the
+in-memory secret key and forces a fresh keygen, an active server can observe
+at most \emph{one} decryption-dependent bit per key set (and the event erases
+the key it depended on). Replacing the assertion with a local error that
+preserves the session closes this residual channel and is required before
+facing A2. Finally, removing client reactions makes IND-CPA sufficient for
+single-party use, but does not confer \cpad security when outputs are shared;
+achieving \cpad across CKKS$\leftrightarrow$TFHE switching requires ciphertext
+hygiene and calibrated noise flooding~\cite{santato26,lmss22,appaware24}.

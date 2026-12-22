@@ -1,0 +1,1152 @@
+diff --git a/crates/pc-tfhe/src/lib.rs b/crates/pc-tfhe/src/lib.rs
+--- a/crates/pc-tfhe/src/lib.rs
++++ b/crates/pc-tfhe/src/lib.rs
+@@ -27,6 +27,7 @@
+ pub mod params;
+ pub mod pbs;
+ pub mod rlwe;
++pub mod ser;
+ pub mod switch;
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -35,5 +36,10 @@
+     Params(String),
+     #[error(transparent)]
+     Core(#[from] pc_core::error::Error),
++    /// A serialized key bundle that is not one (`ser`: bad magic / version, truncated, inconsistent).
++    #[error("format error: {0}")]
++    Format(String),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
+ }
+ pub type Result<T> = std::result::Result<T, Error>;
+diff --git a/crates/pc-tfhe/src/lwe.rs b/crates/pc-tfhe/src/lwe.rs
+--- a/crates/pc-tfhe/src/lwe.rs
++++ b/crates/pc-tfhe/src/lwe.rs
+@@ -71,7 +71,7 @@
+     pub b: Vec<u64>,
+     pub mask: KsMask,
+     /// a seeded key's masks [o][r], expanded on first use (`masks`)
+-    cache: OnceLock<Vec<u32>>,
++    pub(crate) cache: OnceLock<Vec<u32>>,
+ }
+ 
+ impl LweKsk {
+diff --git a/crates/pc-tfhe/src/pack.rs b/crates/pc-tfhe/src/pack.rs
+--- a/crates/pc-tfhe/src/pack.rs
++++ b/crates/pc-tfhe/src/pack.rs
+@@ -32,11 +32,11 @@
+     pub rns: Rns,
+     pub sigma: f64,
+     /// [i][t][prime] -> c0, NTT form
+-    c0: Vec<Vec<[Vec<u64>; 2]>>,
++    pub(crate) c0: Vec<Vec<[Vec<u64>; 2]>>,
+     /// stored c1 [i][t][prime] (None: seeded)
+-    c1: Option<Vec<Vec<[Vec<u64>; 2]>>>,
++    pub(crate) c1: Option<Vec<Vec<[Vec<u64>; 2]>>>,
+     pub seed: Option<MaskSeed>,
+-    cache: OnceLock<Vec<Vec<[(Vec<u64>, Vec<u64>); 2]>>>,
++    pub(crate) cache: OnceLock<Vec<Vec<[(Vec<u64>, Vec<u64>); 2]>>>,
+ }
+ 
+ /// The default packing gadget over Q: base 2^8, 3 levels (truncation Q / 2^24: below a q_in ~ 2^28 input's own noise).
+diff --git a/crates/pc-tfhe/src/pbs.rs b/crates/pc-tfhe/src/pbs.rs
+--- a/crates/pc-tfhe/src/pbs.rs
++++ b/crates/pc-tfhe/src/pbs.rs
+@@ -128,10 +128,10 @@
+ /// GGSW of a small integer mu: rows (Z + mu g_t (1, 0)) and (Z + mu g_t (0, 1)), per prime, stored in NTT form.
+ pub struct Ggsw {
+     /// [component c][level t][prime] -> c0 in NTT form
+-    c0: Vec<Vec<[Vec<u64>; 2]>>,
++    pub(crate) c0: Vec<Vec<[Vec<u64>; 2]>>,
+     pub mask: RowMask,
+     /// the rows (c0, c1), materialized on first use (`rows`)
+-    cache: OnceLock<Vec<Vec<[(Vec<u64>, Vec<u64>); 2]>>>,
++    pub(crate) cache: OnceLock<Vec<Vec<[(Vec<u64>, Vec<u64>); 2]>>>,
+ }
+ 
+ impl Ggsw {
+diff --git a/crates/pc-tfhe/src/ser.rs b/crates/pc-tfhe/src/ser.rs
+--- a/crates/pc-tfhe/src/ser.rs
++++ b/crates/pc-tfhe/src/ser.rs
+@@ -0,0 +1,1039 @@
++//! Binary serialization of the switch's key bundle (`switch::Switcher`): a client generates the keys, a server loads
++//! them from a file.
++//!
++//! Layout (every integer little-endian; `len` = a u64 count; a flag = one byte 0 / 1):
++//!
++//!   "PCTFHESW" | version u32
++//!   Params (declaration order: usize / u64 as u64, u32 as u32, f64 as its IEEE bits, bool as a flag)
++//!   n u64 | p0 u64 | p1 u64
++//!   ntt_p: len, then per table NTT
++//!   RingSwitchKey: GADGET | factor u64 | c0: len x V64 | flag [c1: len x V64] | flag [SEED]
++//!   LweKsk (KSK): GADGET | n_in u64 | n_out u64 | b: V64 | mask kind u8 (0 seeded: SEED; 1 stored: V32)
++//!   BootstrapKey (BSK) x 3: bsk | flag [bsk_lat] | flag [bsk_lat2]
++//!       BSK = GADGET | RNS | group u64 | len groups x (len x GGSW)
++//!       GGSW = ROWS c0 | mask kind u8 (0 seeded: SEED, lane u32, q[2] u64; 1 stored: ROWS)
++//!   RepackKey: GADGET | aux u64 | mods 4 x u64 (cols p0, P; ring p0, p1) | cols c0: ROWS | ring c0: len x PAIR
++//!       | flag [cols c1: ROWS, ring c1: len x PAIR] | flag [SEED cols, SEED ring]
++//!   flag [ChainKey: KSK | p0 u64 | q_br u64]
++//!   flag [PackingKey: GADGET | RNS | sigma f64 | c0: ROWS | flag [c1: ROWS] | flag [SEED]]
++//!   "PCTFHEND"
++//!
++//!   V64 / V32 = len, then len raw u64 / u32 words (one slab: a byte cast of the vector)
++//!   PAIR = V64 V64 (the two limbs / primes), ROWS = len x (len x PAIR)
++//!   SEED = 8 x u32 seed words | tag u32
++//!   GADGET = q u64 | base_log u32 | levels u64 | exact flag | m u64 | g: V64
++//!   NTT = q u64 | n u64 | a 64-bit checksum of the tables (psi powers, inverse powers, n^-1)
++//!   RNS = NTT NTT | q u64 | inv u64
++//!
++//! What a small parameter determines is not dumped: the NTT tables, the RNS constants and the gadgets are rebuilt by
++//! their constructors on load and checked against what the writer held (the gadget's g and m word for word, the
++//! tables by checksum), so a reader whose constructors drifted from the writer's fails instead of computing with
++//! other constants. The materialization caches (`OnceLock`s) are not part of the format: a loaded key starts with
++//! them empty, and a seeded key stays seeded (its masks regenerate from the seed, as on the generating side).
++//!
++//! The file holds no secret key: it is the evaluation-key bundle the server needs, nothing more.
++use std::io::{self, Read, Write};
++use std::path::Path;
++use std::sync::OnceLock;
++
++use pc_core::keys::{KskSeed, MaskSeed};
++
++use crate::chain::ChainKey;
++use crate::gadget::Gadget;
++use crate::lwe::{KsMask, LweKsk};
++use crate::modq::Ntt;
++use crate::pack::PackingKey;
++use crate::params::Params;
++use crate::pbs::{BootstrapKey, Ggsw, Rns, RowMask};
++use crate::switch::{RepackKey, RingSwitchKey, Switcher};
++use crate::{Error, Result};
++
++pub const MAGIC: [u8; 8] = *b"PCTFHESW";
++pub const END: [u8; 8] = *b"PCTFHEND";
++pub const VERSION: u32 = 1;
++
++/// Element counts above these are a corrupt file, not a key (a row count, a slab's words).
++const MAX_COUNT: u64 = 1 << 28;
++const MAX_WORDS: u64 = 1 << 36;
++/// Slabs are read in pieces of this many bytes: a truncated file fails at its end, before a wrong length allocates.
++const READ_CHUNK: usize = 1 << 26;
++
++type Rows = Vec<Vec<[Vec<u64>; 2]>>;
++
++/// The checksum of an NTT's tables as the file records it (FNV-style over the words).
++fn ntt_sum(t: &Ntt) -> u64 {
++    let (psi, ipsi, ninv) = t.tables();
++    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ t.q.rotate_left(17) ^ t.n as u64;
++    for &x in psi.iter().chain(ipsi).chain(std::iter::once(&ninv)) {
++        h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3);
++        h ^= h >> 29;
++    }
++    h
++}
++
++/// The bytes of a word slab in memory order (the file's order on a little-endian host).
++fn bytes_of<T: Word>(v: &[T]) -> &[u8] {
++    // SAFETY: T is u32 or u64 (`Word`): no padding, every byte initialized, u8 has alignment 1
++    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
++}
++
++fn bytes_of_mut<T: Word>(v: &mut [T]) -> &mut [u8] {
++    // SAFETY: as `bytes_of`; every bit pattern is a valid u32 / u64
++    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
++}
++
++/// u32 / u64: the slab element types.
++trait Word: Copy + Default {
++    fn to_le(self) -> Self;
++}
++impl Word for u32 {
++    fn to_le(self) -> u32 {
++        u32::to_le(self)
++    }
++}
++impl Word for u64 {
++    fn to_le(self) -> u64 {
++        u64::to_le(self)
++    }
++}
++
++struct Wr<'a, W: Write>(&'a mut W);
++
++impl<W: Write> Wr<'_, W> {
++    fn raw(&mut self, b: &[u8]) -> io::Result<()> {
++        self.0.write_all(b)
++    }
++    fn u8(&mut self, v: u8) -> io::Result<()> {
++        self.raw(&[v])
++    }
++    fn flag(&mut self, v: bool) -> io::Result<()> {
++        self.u8(v as u8)
++    }
++    fn u32(&mut self, v: u32) -> io::Result<()> {
++        self.raw(&v.to_le_bytes())
++    }
++    fn u64(&mut self, v: u64) -> io::Result<()> {
++        self.raw(&v.to_le_bytes())
++    }
++    fn len(&mut self, v: usize) -> io::Result<()> {
++        self.u64(v as u64)
++    }
++    fn f64(&mut self, v: f64) -> io::Result<()> {
++        self.u64(v.to_bits())
++    }
++    /// len + the words as one slab.
++    fn slab<T: Word>(&mut self, v: &[T]) -> io::Result<()> {
++        self.len(v.len())?;
++        if cfg!(target_endian = "little") {
++            self.raw(bytes_of(v))
++        } else {
++            for c in v.chunks(1 << 16) {
++                let le: Vec<T> = c.iter().map(|x| x.to_le()).collect();
++                self.raw(bytes_of(&le))?;
++            }
++            Ok(())
++        }
++    }
++    fn pair(&mut self, v: &[Vec<u64>; 2]) -> io::Result<()> {
++        self.slab(&v[0])?;
++        self.slab(&v[1])
++    }
++    fn pairs(&mut self, v: &[[Vec<u64>; 2]]) -> io::Result<()> {
++        self.len(v.len())?;
++        v.iter().try_for_each(|p| self.pair(p))
++    }
++    fn rows(&mut self, v: &[Vec<[Vec<u64>; 2]>]) -> io::Result<()> {
++        self.len(v.len())?;
++        v.iter().try_for_each(|r| self.pairs(r))
++    }
++    fn vecs(&mut self, v: &[Vec<u64>]) -> io::Result<()> {
++        self.len(v.len())?;
++        v.iter().try_for_each(|r| self.slab(r))
++    }
++    fn seed(&mut self, s: &MaskSeed) -> io::Result<()> {
++        let MaskSeed { seed: KskSeed(words), tag } = s;
++        words.iter().try_for_each(|&w| self.u32(w))?;
++        self.u32(*tag)
++    }
++    fn gadget(&mut self, g: &Gadget) -> io::Result<()> {
++        self.u64(g.q)?;
++        self.u32(g.base_log)?;
++        self.len(g.levels)?;
++        self.flag(g.exact)?;
++        self.u64(g.m)?;
++        let gs: Vec<u64> = (0..g.levels).map(|t| g.g(t)).collect();
++        self.slab(&gs)
++    }
++    fn ntt(&mut self, t: &Ntt) -> io::Result<()> {
++        self.u64(t.q)?;
++        self.len(t.n)?;
++        self.u64(ntt_sum(t))
++    }
++    fn rns(&mut self, r: &Rns) -> io::Result<()> {
++        let Rns { ntt, q, inv } = r;
++        self.ntt(&ntt[0])?;
++        self.ntt(&ntt[1])?;
++        self.u64(*q)?;
++        self.u64(*inv)
++    }
++    fn params(&mut self, p: &Params) -> io::Result<()> {
++        // destructured: a field added to `Params` does not compile until it is written (and read) here
++        let Params {
++            n_lwe,
++            lwe_sigma_rel,
++            n_br,
++            br_primes,
++            q_br,
++            key_sigma,
++            bsk_sigma,
++            rp_sigma,
++            pbs,
++            pbs_group,
++            ks,
++            rs,
++            rp,
++            rp_aux,
++            rs_factor,
++            out_cf,
++            nu,
++            lat_group,
++            lat_group2,
++            chain,
++            pack,
++            seeded,
++        } = p;
++        self.len(*n_lwe)?;
++        self.f64(*lwe_sigma_rel)?;
++        self.len(*n_br)?;
++        self.u64(br_primes.0)?;
++        self.u64(br_primes.1)?;
++        self.u64(*q_br)?;
++        self.f64(*key_sigma)?;
++        self.f64(*bsk_sigma)?;
++        self.f64(*rp_sigma)?;
++        for g in [pbs, ks, rs, rp] {
++            self.u32(g.0)?;
++            self.len(g.1)?;
++        }
++        self.len(*pbs_group)?;
++        self.u64(*rp_aux)?;
++        self.len(*rs_factor)?;
++        self.u32(*out_cf)?;
++        self.len(*nu)?;
++        self.len(*lat_group)?;
++        self.len(*lat_group2)?;
++        self.flag(*chain)?;
++        self.flag(*pack)?;
++        self.flag(*seeded)
++    }
++    fn ring_switch(&mut self, k: &RingSwitchKey) -> io::Result<()> {
++        let RingSwitchKey { gadget, factor, c0, c1, seed, cache: _ } = k;
++        self.gadget(gadget)?;
++        self.len(*factor)?;
++        self.vecs(c0)?;
++        self.flag(c1.is_some())?;
++        if let Some(c1) = c1 {
++            self.vecs(c1)?;
++        }
++        self.flag(seed.is_some())?;
++        seed.iter().try_for_each(|s| self.seed(s))
++    }
++    fn ksk(&mut self, k: &LweKsk) -> io::Result<()> {
++        let LweKsk { gadget, n_in, n_out, b, mask, cache: _ } = k;
++        self.gadget(gadget)?;
++        self.len(*n_in)?;
++        self.len(*n_out)?;
++        self.slab(b)?;
++        match mask {
++            KsMask::Seeded(s) => {
++                self.u8(0)?;
++                self.seed(s)
++            }
++            KsMask::Stored(m) => {
++                self.u8(1)?;
++                self.slab(m)
++            }
++        }
++    }
++    fn ggsw(&mut self, g: &Ggsw) -> io::Result<()> {
++        let Ggsw { c0, mask, cache: _ } = g;
++        self.rows(c0)?;
++        match mask {
++            RowMask::Seeded { seed, lane, q } => {
++                self.u8(0)?;
++                self.seed(seed)?;
++                self.u32(*lane)?;
++                self.u64(q[0])?;
++                self.u64(q[1])
++            }
++            RowMask::Stored(m) => {
++                self.u8(1)?;
++                self.rows(m)
++            }
++        }
++    }
++    fn bsk(&mut self, k: &BootstrapKey) -> io::Result<()> {
++        let BootstrapKey { gadget, rns, group, ggsw } = k;
++        self.gadget(gadget)?;
++        self.rns(rns)?;
++        self.len(*group)?;
++        self.len(ggsw.len())?;
++        for grp in ggsw {
++            self.len(grp.len())?;
++            grp.iter().try_for_each(|g| self.ggsw(g))?;
++        }
++        Ok(())
++    }
++    fn repack(&mut self, k: &RepackKey) -> io::Result<()> {
++        let RepackKey { gadget, aux, cols_c0, ring_c0, c1, seeds, mods, cols_cache: _, ring_cache: _ } = k;
++        self.gadget(gadget)?;
++        self.u64(*aux)?;
++        for m in mods.0.iter().chain(&mods.1) {
++            self.u64(*m)?;
++        }
++        self.rows(cols_c0)?;
++        self.pairs(ring_c0)?;
++        self.flag(c1.is_some())?;
++        if let Some((cols, ring)) = c1 {
++            self.rows(cols)?;
++            self.pairs(ring)?;
++        }
++        self.flag(seeds.is_some())?;
++        if let Some((a, b)) = seeds {
++            self.seed(a)?;
++            self.seed(b)?;
++        }
++        Ok(())
++    }
++    fn chain(&mut self, k: &ChainKey) -> io::Result<()> {
++        let ChainKey { ksk, p0, q_br } = k;
++        self.ksk(ksk)?;
++        self.u64(*p0)?;
++        self.u64(*q_br)
++    }
++    fn packing(&mut self, k: &PackingKey) -> io::Result<()> {
++        let PackingKey { gadget, rns, sigma, c0, c1, seed, cache: _ } = k;
++        self.gadget(gadget)?;
++        self.rns(rns)?;
++        self.f64(*sigma)?;
++        self.rows(c0)?;
++        self.flag(c1.is_some())?;
++        if let Some(c1) = c1 {
++            self.rows(c1)?;
++        }
++        self.flag(seed.is_some())?;
++        seed.iter().try_for_each(|s| self.seed(s))
++    }
++}
++
++struct Rd<'a, R: Read> {
++    r: &'a mut R,
++    /// the section being read (error messages)
++    at: &'static str,
++}
++
++impl<R: Read> Rd<'_, R> {
++    fn bad<T>(&self, what: impl std::fmt::Display) -> Result<T> {
++        Err(Error::Format(format!("switcher keys ({}): {what}", self.at)))
++    }
++    fn raw(&mut self, b: &mut [u8]) -> Result<()> {
++        match self.r.read_exact(b) {
++            Ok(()) => Ok(()),
++            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => self.bad("truncated: the data ends inside this section"),
++            Err(e) => Err(Error::Io(e)),
++        }
++    }
++    fn u8(&mut self) -> Result<u8> {
++        let mut b = [0u8; 1];
++        self.raw(&mut b)?;
++        Ok(b[0])
++    }
++    fn flag(&mut self) -> Result<bool> {
++        match self.u8()? {
++            0 => Ok(false),
++            1 => Ok(true),
++            v => self.bad(format!("flag byte {v} (0 or 1)")),
++        }
++    }
++    fn u32(&mut self) -> Result<u32> {
++        let mut b = [0u8; 4];
++        self.raw(&mut b)?;
++        Ok(u32::from_le_bytes(b))
++    }
++    fn u64(&mut self) -> Result<u64> {
++        let mut b = [0u8; 8];
++        self.raw(&mut b)?;
++        Ok(u64::from_le_bytes(b))
++    }
++    fn f64(&mut self) -> Result<f64> {
++        Ok(f64::from_bits(self.u64()?))
++    }
++    fn count(&mut self, max: u64) -> Result<usize> {
++        let v = self.u64()?;
++        if v > max {
++            return self.bad(format!("length {v} (at most {max}): not a key file's"));
++        }
++        Ok(v as usize)
++    }
++    fn len(&mut self) -> Result<usize> {
++        self.count(MAX_COUNT)
++    }
++    fn slab<T: Word>(&mut self) -> Result<Vec<T>> {
++        let n = self.count(MAX_WORDS)?;
++        let step = READ_CHUNK / std::mem::size_of::<T>();
++        let mut v: Vec<T> = Vec::new();
++        while v.len() < n {
++            let at = v.len();
++            v.resize(n.min(at + step), T::default());
++            self.raw(bytes_of_mut(&mut v[at..]))?;
++        }
++        if cfg!(target_endian = "big") {
++            v.iter_mut().for_each(|x| *x = x.to_le());
++        }
++        Ok(v)
++    }
++    fn pair(&mut self) -> Result<[Vec<u64>; 2]> {
++        Ok([self.slab()?, self.slab()?])
++    }
++    fn pairs(&mut self) -> Result<Vec<[Vec<u64>; 2]>> {
++        (0..self.len()?).map(|_| self.pair()).collect()
++    }
++    fn rows(&mut self) -> Result<Rows> {
++        (0..self.len()?).map(|_| self.pairs()).collect()
++    }
++    fn vecs(&mut self) -> Result<Vec<Vec<u64>>> {
++        (0..self.len()?).map(|_| self.slab()).collect()
++    }
++    fn seed(&mut self) -> Result<MaskSeed> {
++        let mut words = [0u32; 8];
++        for w in words.iter_mut() {
++            *w = self.u32()?;
++        }
++        Ok(MaskSeed { seed: KskSeed(words), tag: self.u32()? })
++    }
++    /// The gadget rebuilt by `Gadget::new` (its preconditions checked here: the constructor asserts them) and
++    /// compared with the writer's g and m.
++    fn gadget(&mut self) -> Result<Gadget> {
++        let (q, base_log, levels, exact, m) = (self.u64()?, self.u32()?, self.len()?, self.flag()?, self.u64()?);
++        let g: Vec<u64> = self.slab()?;
++        let bits = base_log as u128 * levels as u128;
++        if q < 2 || base_log == 0 || levels == 0 || bits >= 62 || exact != ((1u128 << bits) >= q as u128) {
++            return self.bad(format!("gadget q {q} base 2^{base_log} levels {levels} exact {exact}: not a valid gadget"));
++        }
++        let gd = Gadget::new(q, (base_log, levels), exact);
++        if g.len() != levels || gd.m != m || (0..levels).any(|t| gd.g(t) != g[t]) {
++            return self.bad(format!("gadget q {q} base 2^{base_log} levels {levels} exact {exact}: rebuilt values differ from the stored ones"));
++        }
++        Ok(gd)
++    }
++    fn ntt_header(&mut self) -> Result<(u64, usize, u64)> {
++        let (q, n, sum) = (self.u64()?, self.len()?, self.u64()?);
++        if q < 3 || n == 0 {
++            return self.bad(format!("ntt modulus {q} degree {n}"));
++        }
++        Ok((q, n, sum))
++    }
++    fn ntt_check(&self, t: &Ntt, sum: u64) -> Result<()> {
++        if ntt_sum(t) != sum {
++            return self.bad(format!("ntt tables of q {} degree {}: rebuilt tables differ from the writer's", t.q, t.n));
++        }
++        Ok(())
++    }
++    fn ntt(&mut self) -> Result<Ntt> {
++        let (q, n, sum) = self.ntt_header()?;
++        let t = Ntt::new(q, n)?;
++        self.ntt_check(&t, sum)?;
++        Ok(t)
++    }
++    fn rns(&mut self) -> Result<Rns> {
++        let (qa, na, sa) = self.ntt_header()?;
++        let (qb, nb, sb) = self.ntt_header()?;
++        let (q, inv) = (self.u64()?, self.u64()?);
++        if na != nb || qa.checked_mul(qb) != Some(q) {
++            return self.bad(format!("rns primes {qa} (degree {na}), {qb} (degree {nb}), product {q}"));
++        }
++        let r = Rns::new(qa, qb, na)?;
++        self.ntt_check(&r.ntt[0], sa)?;
++        self.ntt_check(&r.ntt[1], sb)?;
++        if r.q != q || r.inv != inv {
++            return self.bad(format!("rns constants of {qa} x {qb}: rebuilt values differ from the stored ones"));
++        }
++        Ok(r)
++    }
++    fn params(&mut self) -> Result<Params> {
++        let n_lwe = self.len()?;
++        let lwe_sigma_rel = self.f64()?;
++        let n_br = self.len()?;
++        let br_primes = (self.u64()?, self.u64()?);
++        let q_br = self.u64()?;
++        let (key_sigma, bsk_sigma, rp_sigma) = (self.f64()?, self.f64()?, self.f64()?);
++        let mut g = [(0u32, 0usize); 4];
++        for x in g.iter_mut() {
++            *x = (self.u32()?, self.len()?);
++        }
++        let [pbs, ks, rs, rp] = g;
++        let pbs_group = self.len()?;
++        let rp_aux = self.u64()?;
++        let rs_factor = self.len()?;
++        let out_cf = self.u32()?;
++        let (nu, lat_group, lat_group2) = (self.len()?, self.len()?, self.len()?);
++        let (chain, pack, seeded) = (self.flag()?, self.flag()?, self.flag()?);
++        Ok(Params {
++            n_lwe,
++            lwe_sigma_rel,
++            n_br,
++            br_primes,
++            q_br,
++            key_sigma,
++            bsk_sigma,
++            rp_sigma,
++            pbs,
++            pbs_group,
++            ks,
++            rs,
++            rp,
++            rp_aux,
++            rs_factor,
++            out_cf,
++            nu,
++            lat_group,
++            lat_group2,
++            chain,
++            pack,
++            seeded,
++        })
++    }
++    fn ring_switch(&mut self) -> Result<RingSwitchKey> {
++        let gadget = self.gadget()?;
++        let factor = self.len()?;
++        let c0 = self.vecs()?;
++        let c1 = if self.flag()? { Some(self.vecs()?) } else { None };
++        let seed = if self.flag()? { Some(self.seed()?) } else { None };
++        if c1.is_none() && seed.is_none() {
++            return self.bad("neither masks nor their seed");
++        }
++        if c0.len() != gadget.levels || c1.as_ref().is_some_and(|c| c.len() != c0.len()) {
++            return self.bad(format!("{} key rows for {} gadget levels", c0.len(), gadget.levels));
++        }
++        Ok(RingSwitchKey { gadget, factor, c0, c1, seed, cache: OnceLock::new() })
++    }
++    fn ksk(&mut self) -> Result<LweKsk> {
++        let gadget = self.gadget()?;
++        let (n_in, n_out) = (self.len()?, self.len()?);
++        let b: Vec<u64> = self.slab()?;
++        let mask = match self.u8()? {
++            0 => KsMask::Seeded(self.seed()?),
++            1 => KsMask::Stored(self.slab()?),
++            v => return self.bad(format!("mask kind {v} (0 seeded, 1 stored)")),
++        };
++        let k = n_in * gadget.levels;
++        if b.len() != k || matches!(&mask, KsMask::Stored(m) if m.len() != k * n_out) {
++            return self.bad(format!("{} bodies for {n_in} x {} key rows (n_out {n_out})", b.len(), gadget.levels));
++        }
++        Ok(LweKsk { gadget, n_in, n_out, b, mask, cache: OnceLock::new() })
++    }
++    fn ggsw(&mut self) -> Result<Ggsw> {
++        let c0 = self.rows()?;
++        let mask = match self.u8()? {
++            0 => RowMask::Seeded { seed: self.seed()?, lane: self.u32()?, q: [self.u64()?, self.u64()?] },
++            1 => RowMask::Stored(self.rows()?),
++            v => return self.bad(format!("mask kind {v} (0 seeded, 1 stored)")),
++        };
++        Ok(Ggsw { c0, mask, cache: OnceLock::new() })
++    }
++    fn bsk(&mut self) -> Result<BootstrapKey> {
++        let gadget = self.gadget()?;
++        let rns = self.rns()?;
++        let group = self.len()?;
++        let ggsw: Vec<Vec<Ggsw>> = (0..self.len()?).map(|_| (0..self.len()?).map(|_| self.ggsw()).collect()).collect::<Result<_>>()?;
++        if !(1..=16).contains(&group) || ggsw.iter().any(|g| g.len() != (1usize << group) - 1) {
++            return self.bad(format!("groups of {group} key bits do not hold 2^{group} - 1 GGSWs each"));
++        }
++        Ok(BootstrapKey { gadget, rns, group, ggsw })
++    }
++    fn repack(&mut self) -> Result<RepackKey> {
++        let gadget = self.gadget()?;
++        let aux = self.u64()?;
++        let mods = ([self.u64()?, self.u64()?], [self.u64()?, self.u64()?]);
++        let cols_c0 = self.rows()?;
++        let ring_c0 = self.pairs()?;
++        let c1 = if self.flag()? { Some((self.rows()?, self.pairs()?)) } else { None };
++        let seeds = if self.flag()? { Some((self.seed()?, self.seed()?)) } else { None };
++        if c1.is_none() && seeds.is_none() {
++            return self.bad("neither masks nor their seeds");
++        }
++        Ok(RepackKey { gadget, aux, cols_c0, ring_c0, c1, seeds, mods, cols_cache: OnceLock::new(), ring_cache: OnceLock::new() })
++    }
++    fn chain(&mut self) -> Result<ChainKey> {
++        Ok(ChainKey { ksk: self.ksk()?, p0: self.u64()?, q_br: self.u64()? })
++    }
++    fn packing(&mut self) -> Result<PackingKey> {
++        let gadget = self.gadget()?;
++        let rns = self.rns()?;
++        let sigma = self.f64()?;
++        let c0 = self.rows()?;
++        let c1 = if self.flag()? { Some(self.rows()?) } else { None };
++        let seed = if self.flag()? { Some(self.seed()?) } else { None };
++        if c1.is_none() && seed.is_none() {
++            return self.bad("neither masks nor their seed");
++        }
++        Ok(PackingKey { gadget, rns, sigma, c0, c1, seed, cache: OnceLock::new() })
++    }
++}
++
++impl Switcher {
++    /// The key bundle in the module's binary layout (seeded keys stay seeded: their c0 / bodies and the seeds).
++    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
++        // destructured: a field added to `Switcher` does not compile until it is written (and read) here
++        let Switcher { params, n, p0, p1, ntt_p, rs, ksk, bsk, bsk_lat, bsk_lat2, repack, chain, pack } = self;
++        let mut w = Wr(w);
++        w.raw(&MAGIC)?;
++        w.u32(VERSION)?;
++        w.params(params)?;
++        w.len(*n)?;
++        w.u64(*p0)?;
++        w.u64(*p1)?;
++        w.len(ntt_p.len())?;
++        ntt_p.iter().try_for_each(|t| w.ntt(t))?;
++        w.ring_switch(rs)?;
++        w.ksk(ksk)?;
++        w.bsk(bsk)?;
++        for k in [bsk_lat, bsk_lat2] {
++            w.flag(k.is_some())?;
++            k.iter().try_for_each(|k| w.bsk(k))?;
++        }
++        w.repack(repack)?;
++        w.flag(chain.is_some())?;
++        chain.iter().try_for_each(|k| w.chain(k))?;
++        w.flag(pack.is_some())?;
++        pack.iter().try_for_each(|k| w.packing(k))?;
++        w.raw(&END)
++    }
++
++    /// The bundle `write_to` wrote. Errors (`Error::Format`): a wrong magic or version, a truncated or inconsistent
++    /// stream, a gadget / NTT / RNS that does not rebuild to the writer's values. Reads exactly the bundle's bytes
++    /// (through its end marker), nothing after them.
++    pub fn read_from(r: &mut impl Read) -> Result<Switcher> {
++        let mut r = Rd { r, at: "header" };
++        let mut magic = [0u8; 8];
++        r.raw(&mut magic)?;
++        if magic != MAGIC {
++            return r.bad(format!("bad magic {magic:02x?}: not a pc-tfhe switcher key file (expected {:?})", std::str::from_utf8(&MAGIC).unwrap()));
++        }
++        let version = r.u32()?;
++        if version != VERSION {
++            return r.bad(format!("format version {version}, this build reads version {VERSION}"));
++        }
++        r.at = "params";
++        let params = r.params()?;
++        let (n, p0, p1) = (r.len()?, r.u64()?, r.u64()?);
++        r.at = "ckks ntt tables";
++        let ntt_p: Vec<Ntt> = (0..r.len()?).map(|_| r.ntt()).collect::<Result<_>>()?;
++        if ntt_p.len() != 2 || ntt_p[0].q != p0 || ntt_p[1].q != p1 || ntt_p.iter().any(|t| t.n != n) {
++            return r.bad(format!("the tables are not those of (p0, p1) = ({p0}, {p1}) at degree {n}"));
++        }
++        r.at = "ring-switch key";
++        let rs = r.ring_switch()?;
++        r.at = "LWE key-switching key";
++        let ksk = r.ksk()?;
++        r.at = "bootstrapping key";
++        let bsk = r.bsk()?;
++        r.at = "latency bootstrapping key";
++        let bsk_lat = if r.flag()? { Some(r.bsk()?) } else { None };
++        r.at = "second latency bootstrapping key";
++        let bsk_lat2 = if r.flag()? { Some(r.bsk()?) } else { None };
++        r.at = "repack key";
++        let repack = r.repack()?;
++        r.at = "chain key";
++        let chain = if r.flag()? { Some(r.chain()?) } else { None };
++        r.at = "packing key";
++        let pack = if r.flag()? { Some(r.packing()?) } else { None };
++        r.at = "end marker";
++        let mut end = [0u8; 8];
++        r.raw(&mut end)?;
++        if end != END {
++            return r.bad(format!("bad end marker {end:02x?}: the stream is corrupt or of another layout"));
++        }
++        Ok(Switcher { params, n, p0, p1, ntt_p, rs, ksk, bsk, bsk_lat, bsk_lat2, repack, chain, pack })
++    }
++
++    /// `write_to` a file (created or truncated), flushed.
++    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
++        let mut w = io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
++        self.write_to(&mut w)?;
++        w.flush()
++    }
++
++    /// `read_from` a file.
++    pub fn load(path: impl AsRef<Path>) -> Result<Switcher> {
++        let mut r = io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
++        Switcher::read_from(&mut r)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use pc_core::keys::{sample_ternary, DiscreteGaussian, Prng};
++
++    use super::*;
++    use crate::modq::prime_below;
++    use crate::pbs::sign01;
++    use crate::rlwe::RnsRlwe;
++
++    const N: usize = 4096;
++
++    fn ternary(prng: &mut Prng, n: usize) -> Vec<i64> {
++        sample_ternary(prng, n).into_iter().map(|x| x as i64).collect()
++    }
++
++    /// Every optional key on: the chain key, the packing key and both latency bootstrapping keys.
++    fn full_params(seeded: bool) -> Params {
++        let mut p = Params::new(N).unwrap();
++        p.chain = true;
++        p.pack = true;
++        p.lat_group = 5;
++        p.lat_group2 = 4;
++        p.seeded = seeded;
++        p
++    }
++
++    fn setup(params: Params, seed: u32) -> (Switcher, Vec<i64>, Prng) {
++        let mut prng = Prng::from_seed([seed, 1, 2, 3, 4, 5, 6, 7], 0);
++        let p0 = prime_below(28, 1 << 17).unwrap();
++        let p1 = prime_below(28, 1 << 18).unwrap();
++        let s = ternary(&mut prng, N);
++        let sw = Switcher::generate(params, &s, p0, p1, &mut prng).unwrap();
++        (sw, s, prng)
++    }
++
++    fn same_gadget(a: &Gadget, b: &Gadget, what: &str) {
++        assert_eq!((a.q, a.base_log, a.levels, a.exact, a.m), (b.q, b.base_log, b.levels, b.exact, b.m), "{what}: gadget");
++        for t in 0..a.levels {
++            assert_eq!(a.g(t), b.g(t), "{what}: gadget g[{t}]");
++        }
++    }
++
++    fn same_ntt(a: &Ntt, b: &Ntt, what: &str) {
++        assert_eq!((a.q, a.n), (b.q, b.n), "{what}: ntt");
++        assert!(a.tables() == b.tables(), "{what}: ntt tables");
++    }
++
++    fn same_rns(a: &Rns, b: &Rns, what: &str) {
++        same_ntt(&a.ntt[0], &b.ntt[0], what);
++        same_ntt(&a.ntt[1], &b.ntt[1], what);
++        assert_eq!((a.q, a.inv), (b.q, b.inv), "{what}: rns");
++    }
++
++    fn same_ksk(a: &LweKsk, b: &LweKsk, what: &str) {
++        same_gadget(&a.gadget, &b.gadget, what);
++        assert_eq!((a.n_in, a.n_out), (b.n_in, b.n_out), "{what}: dimensions");
++        assert_eq!(a.seed(), b.seed(), "{what}: seed");
++        assert_eq!(matches!(a.mask, KsMask::Seeded(_)), matches!(b.mask, KsMask::Seeded(_)), "{what}: mask form");
++        assert!(a.b == b.b, "{what}: bodies");
++        assert!(!a.masks().is_empty() && a.masks() == b.masks(), "{what}: masks");
++    }
++
++    fn same_bsk(a: &BootstrapKey, b: &BootstrapKey, what: &str) {
++        same_gadget(&a.gadget, &b.gadget, what);
++        same_rns(&a.rns, &b.rns, what);
++        assert_eq!(a.group, b.group, "{what}: group");
++        assert_eq!(a.ggsw.len(), b.ggsw.len(), "{what}: groups");
++        for (i, (ga, gb)) in a.ggsw.iter().zip(&b.ggsw).enumerate() {
++            assert_eq!(ga.len(), gb.len(), "{what}: group {i}");
++            for (m, (x, y)) in ga.iter().zip(gb).enumerate() {
++                match (&x.mask, &y.mask) {
++                    (RowMask::Seeded { seed: s0, lane: l0, q: q0 }, RowMask::Seeded { seed: s1, lane: l1, q: q1 }) => {
++                        assert_eq!((s0, l0, q0), (s1, l1, q1), "{what}: ggsw [{i}][{m}] seed")
++                    }
++                    (RowMask::Stored(_), RowMask::Stored(_)) => {}
++                    _ => panic!("{what}: ggsw [{i}][{m}] changed its mask form"),
++                }
++                assert!(!x.rows().is_empty() && x.rows() == y.rows(), "{what}: ggsw [{i}][{m}] rows");
++            }
++        }
++        assert_eq!(a.stored_bytes(), b.stored_bytes(), "{what}: stored bytes");
++    }
++
++    /// Every field of the two bundles, the keys through the accessors that materialize their rows.
++    fn same_switcher(a: &Switcher, b: &Switcher) {
++        assert_eq!(a.params, b.params, "params");
++        assert_eq!((a.n, a.p0, a.p1), (b.n, b.p0, b.p1));
++        assert_eq!(a.ntt_p.len(), b.ntt_p.len());
++        for (x, y) in a.ntt_p.iter().zip(&b.ntt_p) {
++            same_ntt(x, y, "ntt_p");
++        }
++        // ring switch
++        same_gadget(&a.rs.gadget, &b.rs.gadget, "rs");
++        assert_eq!((a.rs.factor, a.rs.seed), (b.rs.factor, b.rs.seed), "rs");
++        assert!(!a.rs.keys().is_empty() && a.rs.keys() == b.rs.keys(), "rs keys");
++        assert_eq!(a.rs.stored_bytes(), b.rs.stored_bytes(), "rs stored bytes");
++        // key switches
++        same_ksk(&a.ksk, &b.ksk, "ksk");
++        // bootstrapping keys
++        same_bsk(&a.bsk, &b.bsk, "bsk");
++        for (x, y, what) in [(&a.bsk_lat, &b.bsk_lat, "bsk_lat"), (&a.bsk_lat2, &b.bsk_lat2, "bsk_lat2")] {
++            assert_eq!(x.is_some(), y.is_some(), "{what}");
++            if let (Some(x), Some(y)) = (x, y) {
++                same_bsk(x, y, what);
++            }
++        }
++        // repack
++        same_gadget(&a.repack.gadget, &b.repack.gadget, "repack");
++        assert_eq!((a.repack.aux, a.repack.seeds, a.repack.mods), (b.repack.aux, b.repack.seeds, b.repack.mods), "repack");
++        assert!(!a.repack.cols().is_empty() && a.repack.cols() == b.repack.cols(), "repack cols");
++        assert!(!a.repack.ring().is_empty() && a.repack.ring() == b.repack.ring(), "repack ring");
++        assert_eq!(a.repack.stored_bytes(), b.repack.stored_bytes(), "repack stored bytes");
++        // chain
++        assert_eq!(a.chain.is_some(), b.chain.is_some(), "chain");
++        if let (Some(x), Some(y)) = (&a.chain, &b.chain) {
++            same_ksk(&x.ksk, &y.ksk, "chain ksk");
++            assert_eq!((x.p0, x.q_br), (y.p0, y.q_br), "chain");
++        }
++        // packing
++        assert_eq!(a.pack.is_some(), b.pack.is_some(), "pack");
++        if let (Some(x), Some(y)) = (&a.pack, &b.pack) {
++            same_gadget(&x.gadget, &y.gadget, "pack");
++            same_rns(&x.rns, &y.rns, "pack");
++            assert_eq!((x.sigma.to_bits(), x.seed), (y.sigma.to_bits(), y.seed), "pack");
++            assert!(!x.keys().is_empty() && x.keys() == y.keys(), "pack keys");
++            assert_eq!(x.stored_bytes(), y.stored_bytes(), "pack stored bytes");
++        }
++        assert_eq!(a.stored_sizes(), b.stored_sizes(), "stored sizes");
++    }
++
++    fn roundtrip(seeded: bool) {
++        let t0 = std::time::Instant::now();
++        let (sw, s, mut prng) = setup(full_params(seeded), 41 + seeded as u32);
++        assert!(sw.chain.is_some() && sw.pack.is_some() && sw.bsk_lat.is_some() && sw.bsk_lat2.is_some());
++        assert_eq!(sw.rs.seed.is_some(), seeded);
++        let t_gen = t0.elapsed().as_secs_f64();
++        // the input ciphertext, as tests/switch.rs builds it
++        let q0 = sw.p0 as i128 * sw.p1 as i128;
++        let dg = DiscreteGaussian::new(3.19).unwrap();
++        let m: Vec<f64> = (0..N).map(|_| prng.uniform_f64() * 1.8 - 0.9).collect();
++        let valid: Vec<usize> = (0..12).map(|i| i * 331 + 5).collect();
++        let msg: Vec<i128> = m.iter().map(|&v| (v * q0 as f64 / 4.0).round() as i128).collect();
++        let ct = RnsRlwe::encrypt(&msg, &s, &sw.ntt_p, &dg, &mut prng);
++        let (tv, off) = sign01(sw.params.n_br, sw.delta_br());
++
++        // written before any cache of the original is materialized, read back
++        let mut bytes = Vec::new();
++        let t = std::time::Instant::now();
++        sw.write_to(&mut bytes).unwrap();
++        let t_wr = t.elapsed().as_secs_f64();
++        let t = std::time::Instant::now();
++        let mut cur = &bytes[..];
++        let back = Switcher::read_from(&mut cur).unwrap();
++        let t_rd = t.elapsed().as_secs_f64();
++        assert!(cur.is_empty(), "read_from left {} bytes", cur.len());
++
++        // the caches that expand in parallel are filled outside the pool's workers, as `Switcher::lwes_shifted` does
++        // for the key switch (a worker blocked on a `OnceLock` another worker fills with a nested parallel loop can
++        // deadlock the pool); the reloaded bundle's start empty
++        for k in [&sw, &back] {
++            let _ = (k.ksk.masks(), k.repack.cols());
++        }
++        // (b) the switch itself: bit-identical outputs (and the right ones)
++        let out = sw.apply(&ct, &valid, &tv, off);
++        let out_back = back.apply(&ct, &valid, &tv, off);
++        assert!(out == out_back, "apply differs between the original and the reloaded keys");
++        let ph = out_back.phase(&s, &sw.ntt_p);
++        for &j in &valid {
++            if m[j].abs() < 0.02 {
++                continue;
++            }
++            let want = if m[j] >= 0.0 { 1.0 } else { 0.0 };
++            let got = crate::pbs::unwarp(ph[j] as f64 / q0 as f64, sw.params.out_cf);
++            assert!((got - want).abs() < 1e-3, "reloaded keys: coefficient {j}: m {} want {want} got {got}", m[j]);
++        }
++        // the other consumers of the bundle: the shifted loads (ksk + bsk) and the chain key's key switch
++        let l0 = sw.load_shifted(&ct, &valid[..2], &[0, 1], &tv, off);
++        let l1 = back.load_shifted(&ct, &valid[..2], &[0, 1], &tv, off);
++        assert!(l0 == l1, "load_shifted differs");
++        assert!(sw.chain.as_ref().unwrap().input(&l0[0]) == back.chain.as_ref().unwrap().input(&l1[0]), "chain input differs");
++        for (x, y) in [(&sw.bsk_lat, &back.bsk_lat), (&sw.bsk_lat2, &back.bsk_lat2)] {
++            let lwe = sw.lwes_shifted(&ct, &valid[..1], 0);
++            let (x, y) = (x.as_ref().unwrap(), y.as_ref().unwrap());
++            assert!(x.bootstrap_ext(&tv, off, &lwe[0], sw.p0, sw.params.nu) == y.bootstrap_ext(&tv, off, &lwe[0], sw.p0, sw.params.nu), "latency bootstrap differs");
++        }
++
++        // (a) every key, materialized, word for word
++        same_switcher(&sw, &back);
++
++        // the reloaded bundle writes the same bytes (after its caches filled: they are not part of the format)
++        let mut again = Vec::new();
++        back.write_to(&mut again).unwrap();
++        assert!(bytes == again, "the reloaded bundle serializes differently");
++        eprintln!(
++            "ser roundtrip (seeded {seeded}): {} bytes, generate {t_gen:.2} s, write {t_wr:.3} s, read {t_rd:.3} s; stored sizes sum {} bytes",
++            bytes.len(),
++            sw.stored_sizes().iter().map(|x| x.1).sum::<usize>()
++        );
++    }
++
++    #[test]
++    fn roundtrip_seeded() {
++        roundtrip(true);
++    }
++
++    #[test]
++    fn roundtrip_stored() {
++        roundtrip(false);
++    }
++
++    fn format_err(r: Result<Switcher>) -> String {
++        match r {
++            Err(Error::Format(m)) => m,
++            Err(e) => panic!("expected a format error, got: {e}"),
++            Ok(_) => panic!("expected a format error, the read succeeded"),
++        }
++    }
++
++    /// A bad magic, another version, truncation anywhere and a corrupt constant fail with a format error (no panic,
++    /// no giant allocation).
++    #[test]
++    fn rejects_bad_input() {
++        let (sw, _, _) = setup(Params::new(N).unwrap(), 9);
++        let mut bytes = Vec::new();
++        sw.write_to(&mut bytes).unwrap();
++        assert!(Switcher::read_from(&mut &bytes[..]).is_ok());
++
++        let mut b = bytes[..4096].to_vec();
++        b[0] ^= 0x20;
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("bad magic"), "{e}");
++
++        let mut b = bytes[..4096].to_vec();
++        b[8] = 2;
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("version 2"), "{e}");
++
++        // truncation: every length in the header and the first keys' start, then cuts spread over the whole file
++        let len = bytes.len();
++        let cuts = (0..600).chain((1..64).map(|i| i * (len / 64) + i)).chain([len - 9, len - 8, len - 1]);
++        for cut in cuts {
++            let e = format_err(Switcher::read_from(&mut &bytes[..cut]));
++            assert!(e.contains("truncated"), "cut {cut}: {e}");
++        }
++
++        // a damaged end marker
++        let mut b = bytes.clone();
++        b[len - 8..].copy_from_slice(b"PCTFHEXX");
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("end marker"), "{e}");
++
++        // a flipped bit of an NTT checksum, then of the first gadget's stored g: the rebuilt values do not match
++        let mut probe = Vec::new();
++        {
++            let mut w = Wr(&mut probe);
++            w.raw(&MAGIC).unwrap();
++            w.u32(VERSION).unwrap();
++            w.params(&sw.params).unwrap();
++            w.len(sw.n).unwrap();
++            w.u64(sw.p0).unwrap();
++            w.u64(sw.p1).unwrap();
++            w.len(2).unwrap();
++            w.ntt(&sw.ntt_p[0]).unwrap();
++        }
++        // probe ends after ntt_p[0]: its last 8 bytes are that table's checksum
++        let at = probe.len() - 8;
++        let mut b = bytes.clone();
++        b[at] ^= 1;
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("rebuilt tables differ"), "{e}");
++        // ntt_p[1] (24 bytes), then the ring-switch gadget: q, base_log, levels, exact, m, g (len + words)
++        let g0 = probe.len() + 24 + 8 + 4 + 8 + 1 + 8 + 8;
++        let mut b = bytes.clone();
++        b[g0] ^= 1;
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("rebuilt values differ"), "{e}");
++        // a huge slab length (the gadget's g count): rejected as truncated / implausible without allocating it
++        let mut b = bytes.clone();
++        b[g0 - 8..g0].copy_from_slice(&(1u64 << 35).to_le_bytes());
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("truncated") || e.contains("rebuilt values differ"), "{e}");
++        let mut b = bytes.clone();
++        b[g0 - 8..g0].copy_from_slice(&u64::MAX.to_le_bytes());
++        let e = format_err(Switcher::read_from(&mut &b[..]));
++        assert!(e.contains("length"), "{e}");
++    }
++
++    /// A `Write` that only hashes: the bundle's bytes without holding them.
++    struct HashSink {
++        h: u64,
++        len: u64,
++    }
++    impl Write for HashSink {
++        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
++            let mut c = b.chunks_exact(8);
++            for w in &mut c {
++                self.h = (self.h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
++            }
++            for &x in c.remainder() {
++                self.h = (self.h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(7);
++            }
++            self.len += b.len() as u64;
++            Ok(b.len())
++        }
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++
++    /// The production ring (N = 2^16, the n32sph chain's p0, p1, the chain key): file size and save / load times.
++    /// SW_SER_PATH (default /tmp/pc_tfhe_sw_test.bin; deleted afterwards), SW_SER_STORED=1 (stored masks),
++    /// SW_SER_LAT=a,b (latency groups), SW_SER_PACK=1.
++    #[test]
++    #[ignore]
++    fn production_size_timing() {
++        use pc_core::params::{Chain, ChainSpec};
++        let n = 1usize << 16;
++        let chain = Chain::generate(&ChainSpec::n32sph()).unwrap();
++        let (p0, p1) = (chain.q[0], chain.q[1]);
++        let mut params = Params::new(n).unwrap();
++        params.chain = true;
++        params.seeded = std::env::var("SW_SER_STORED").map_or(true, |v| v != "1");
++        params.pack = std::env::var("SW_SER_PACK").is_ok_and(|v| v == "1");
++        if let Ok(v) = std::env::var("SW_SER_LAT") {
++            let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap());
++            params.lat_group = it.next().unwrap_or(0);
++            params.lat_group2 = it.next().unwrap_or(0);
++        }
++        let path = std::env::var("SW_SER_PATH").unwrap_or("/tmp/pc_tfhe_sw_test.bin".into());
++        let mut prng = Prng::from_seed([77, 1, 2, 3, 4, 5, 6, 7], 0);
++        let s = ternary(&mut prng, n);
++        let t = std::time::Instant::now();
++        let sw = Switcher::generate(params.clone(), &s, p0, p1, &mut prng).unwrap();
++        let t_gen = t.elapsed().as_secs_f64();
++
++        let t = std::time::Instant::now();
++        sw.save(&path).unwrap();
++        let t_save = t.elapsed().as_secs_f64();
++        let size = std::fs::metadata(&path).unwrap().len();
++        let t = std::time::Instant::now();
++        let back = Switcher::load(&path);
++        let t_load = t.elapsed().as_secs_f64();
++        std::fs::remove_file(&path).unwrap();
++        let back = back.unwrap();
++
++        // the loaded bundle is the saved one: the same bytes again, the same parameters and sizes
++        let (mut h0, mut h1) = (HashSink { h: 1, len: 0 }, HashSink { h: 1, len: 0 });
++        sw.write_to(&mut h0).unwrap();
++        back.write_to(&mut h1).unwrap();
++        assert_eq!((h0.h, h0.len), (h1.h, h1.len), "the loaded bundle serializes differently");
++        assert_eq!(h0.len, size);
++        assert_eq!(sw.params, back.params);
++        assert_eq!(sw.stored_sizes(), back.stored_sizes());
++        assert!(sw.rs.keys() == back.rs.keys() && sw.repack.ring() == back.repack.ring() && sw.ksk.masks() == back.ksk.masks());
++        assert!(sw.bsk.ggsw[17][3].rows() == back.bsk.ggsw[17][3].rows());
++        eprintln!(
++            "production_size_timing: N {n} p0 {p0} p1 {p1} seeded {} chain {} pack {} lat ({}, {}): file {size} bytes ({:.1} MiB), generate {t_gen:.2} s, save {t_save:.3} s, load {t_load:.3} s",
++            params.seeded,
++            params.chain,
++            params.pack,
++            params.lat_group,
++            params.lat_group2,
++            size as f64 / (1 << 20) as f64
++        );
++    }
++}
+diff --git a/crates/pc-tfhe/src/switch.rs b/crates/pc-tfhe/src/switch.rs
+--- a/crates/pc-tfhe/src/switch.rs
++++ b/crates/pc-tfhe/src/switch.rs
+@@ -55,10 +55,10 @@
+     pub gadget: Gadget,
+     pub factor: usize,
+     /// [t] c0, NTT form
+-    c0: Vec<Vec<u64>>,
+-    c1: Option<Vec<Vec<u64>>>,
++    pub(crate) c0: Vec<Vec<u64>>,
++    pub(crate) c1: Option<Vec<Vec<u64>>>,
+     pub seed: Option<MaskSeed>,
+-    cache: OnceLock<Vec<(Vec<u64>, Vec<u64>)>>,
++    pub(crate) cache: OnceLock<Vec<(Vec<u64>, Vec<u64>)>>,
+ }
+ 
+ impl RingSwitchKey {
+@@ -186,17 +186,17 @@
+     pub gadget: Gadget,
+     pub aux: u64,
+     /// [k][t][limb p0 | P] c0, coefficient form, degree n_br
+-    cols_c0: Vec<Vec<[Vec<u64>; 2]>>,
++    pub(crate) cols_c0: Vec<Vec<[Vec<u64>; 2]>>,
+     /// [t][limb p0 | p1] c0, NTT form, degree N
+-    ring_c0: Vec<[Vec<u64>; 2]>,
++    pub(crate) ring_c0: Vec<[Vec<u64>; 2]>,
+     /// the stored c1s (cols, ring), or the seeds of their masks (cols: lane (k levels + t) 2 + limb, length n_br,
+     /// coefficient form; ring: lane 2 t + limb, length N, NTT form)
+-    c1: Option<(Vec<Vec<[Vec<u64>; 2]>>, Vec<[Vec<u64>; 2]>)>,
++    pub(crate) c1: Option<(Vec<Vec<[Vec<u64>; 2]>>, Vec<[Vec<u64>; 2]>)>,
+     pub seeds: Option<(MaskSeed, MaskSeed)>,
+     /// the limb moduli: cols (p0, P), ring (p0, p1)
+-    mods: ([u64; 2], [u64; 2]),
+-    cols_cache: OnceLock<Vec<Vec<Vec<(Vec<u64>, Vec<u64>)>>>>,
+-    ring_cache: OnceLock<Vec<Vec<(Vec<u64>, Vec<u64>)>>>,
++    pub(crate) mods: ([u64; 2], [u64; 2]),
++    pub(crate) cols_cache: OnceLock<Vec<Vec<Vec<(Vec<u64>, Vec<u64>)>>>>,
++    pub(crate) ring_cache: OnceLock<Vec<Vec<(Vec<u64>, Vec<u64>)>>>,
+ }
+ 
+ impl RepackKey {
