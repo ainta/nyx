@@ -55,16 +55,15 @@ prototype passed \code{BDGL16} (128.5\,bits) but \emph{failed} \code{MATZOV} at
 $d_{\mathrm{num}}=2$ ($\log_2(QP)=80$) raised subring security to 174.6\,bits
 \code{MATZOV} / 178.5\,bits \code{BDGL16} without changing $D=4{,}096$.
 
-We also report the stricter asymptotic \code{ADPS16} Core-SVP lower
-bound~\cite{adps16}, which drops polynomial and memory overheads: under
-Core-SVP, Perseus's \code{n32sph} main ring scores 95.2\,bits (and TFHE
-BSK/LWE score 111.5 and 114.5\,bits). Deployments requiring $\ge 128$\,bits of
-Core-SVP would need fewer modulus levels or a larger ring~\cite{secguidelines24}.
-The sparse bottom secret ($h=32$) is confined to a 308-bit modulus with
-wide-error shift $t=181$ via sparse-secret encapsulation~\cite{bossuat22},
-where lattice attacks are infeasible and combinatorial MITM costs 213.2\,bits
-(dense-key subring encapsulation~\cite{ma25} offers a drop-in future upgrade).
-As in all bootstrapped FHE, evaluation keys assume circular security.
+For completeness, Table~\ref{tab:params} also includes asymptotic \code{ADPS16}
+Core-SVP estimates~\cite{adps16}, which omit polynomial and memory overheads
+(95.2\,bits on Perseus's \code{n32sph} main ring; 111.5--148.3\,bits on TFHE
+and subring keys;~\cite{secguidelines24}). The sparse bottom secret ($h=32$) is
+confined to a 308-bit modulus with wide-error shift $t=181$ via sparse-secret
+encapsulation~\cite{bossuat22}, where lattice attacks are infeasible and
+combinatorial MITM costs 213.2\,bits (dense-key subring
+encapsulation~\cite{ma25} provides a drop-in upgrade). As in all bootstrapped
+FHE, evaluation keys assume circular security.
 
 \subsection{End-to-End Noise Margins}
 \label{sec:margins}

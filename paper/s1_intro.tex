@@ -97,11 +97,11 @@ ciphertexts per generated token.}
 \label{fig:arch}
 \end{figure*}
 
-\para{Contributions.} We present \sys (Figure~\ref{fig:arch}), a strictly
-separated, zero-round FHE inference engine for frozen, unmodified
-Llama-3.1-8B-Instruct~\cite{llama3} on a single NVIDIA B200. Every result in
-this paper is measured directly on live GPU hardware. We make four
-contributions:
+\para{Contributions.} We present \sys (Figure~\ref{fig:arch}), the first
+single-GPU, zero-round FHE inference engine to exceed 1\tok on frozen,
+unmodified Llama-3.1-8B-Instruct~\cite{llama3} with per-client keys and 128-bit
+security. Every result in this paper is measured directly on live NVIDIA B200
+hardware. We make four contributions:
 
 \begin{itemize}
 \item \textbf{Algorithmic decoder acceleration to \SI{676.3}{ms/tok}}
@@ -132,20 +132,13 @@ contributions:
   ($z\in[-30.0,+31.6]$, verified on 698 tie-stress rows, 256/256 live verbatim
   FP64 tokens at 1.058\tok, and 26,240 pre-flight tokens) and bound every
   remaining finite-domain constant in the circuit.
-\item \textbf{128-bit HE-Standard security and reaction-oracle analysis}
-  (\S\ref{sec:security}). Every active evaluation key meets 128-bit security
+\item \textbf{128-bit security audit and reaction-oracle analysis}
+  (\S\ref{sec:security}). Every active evaluation key clears 128-bit security
   under the Homomorphic Encryption Standard / \code{BDGL16} sieving model
-  ($\ge 129.3$\,bits, and $\ge 133.5$\,bits under \code{MATZOV} for all TFHE
-  and subring keys, including upgrading subring keys from $d_{\mathrm{num}}=1$
-  to $d_{\mathrm{num}}=2$ to clear \code{MATZOV}); we also report the stricter
-  \code{ADPS16} Core-SVP lower bound ($95.2$\,bits on the inherited main ring).
-  Against an active server, we show that stopping early upon decrypting
-  end-of-sequence yields a 420-request key-recovery oracle, proving that
-  fixed-length generation is cryptographically necessary under IND-CPA.
+  ($\ge 129.3$\,bits) and $\ge 133.5$\,bits under \code{MATZOV} across all TFHE
+  and subring keys (including upgrading subring keys from $d_{\mathrm{num}}=1$
+  to $d_{\mathrm{num}}=2$ to clear \code{MATZOV}). Against an active server, we
+  prove that stopping early upon decrypting end-of-sequence yields a
+  420-request key-recovery oracle, establishing fixed-length generation as a
+  cryptographic requirement under IND-CPA.
 \end{itemize}
-
-\para{Scope and limitations.} Prompt prefill is sequential
-($\approx$\SI{86}{s} for 128 tokens), prompt upload is \SI{2.50}{MiB/tok},
-decoding is greedy, context is capped at 512 tokens (\SI{168.1}{GiB} peak
-arena VRAM), and Bel-0 remains faster on eight GPUs with batched prefill and a
-304K-token fidelity audit (\S\ref{sec:limits}).

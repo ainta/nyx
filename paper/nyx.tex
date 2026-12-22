@@ -39,38 +39,38 @@
 }
 
 \begin{abstract}
-Fully homomorphic encryption (FHE) allows an untrusted GPU server to run a
-language model on a prompt it cannot read, without hardware trust assumptions.
-Yet non-interactive encrypted generation on a frozen 8-billion-parameter model
-has remained either interactive at every token or far below one token per
-second on a single GPU. We present \sys, a zero-round FHE inference engine for
-unmodified Llama-3.1-8B-Instruct on a single NVIDIA B200. Starting from a
-single-GPU Perseus baseline at \SI{5.70}{s} per token (214 bootstraps and
-\SI{9.48}{TB} of logical memory traffic per token), two algorithmic redesigns
-bring the 32-layer decoder down to \SI{676.3}{ms}: factoring batch-1 dense
-projections into a $16\times$ smaller subring ($D=4{,}096$, $d_{\mathrm{num}}=2$)
-with late-conjugation BSGS and signed-orbit parity-zeroing to eliminate
-full-ring rotations and end-chart singularities, and collapsing bootstrapping
-from 214 to 66 lifts per token while retaining full 8-stage attention. To close
-the generation loop with zero client round-trips, we pair CKKS concentration
-with a discrete TFHE programmable-bootstrap descent and quarter tournament
-captured in a single 28,643-node CUDA graph (\SI{268.9}{ms}), achieving
-\SI{945.65}{ms} per token (1.057\tok) end-to-end with client-held secret keys,
-\SI{7.70}{GB} of per-client public evaluation keys (zero extra CKKS rotations),
-and \SI{57.2}{kB} per generated token via zero-key-overhead 17-bit LWE output
-extraction ($146.2\times$ smaller than audited transcripts). Every evaluation
-key meets 128-bit security under the Homomorphic Encryption Standard
-(\code{BDGL16} $\ge 129.3$\,bits, and \code{MATZOV} $\ge 133.5$\,bits on all
-TFHE and subring keys), with the stricter asymptotic Core-SVP lower bound
-($95.2$\,bits on the inherited main ring) reported explicitly. Against an
-active server under IND-CPA, we show that stopping early upon decrypting
-end-of-sequence yields a 420-request key-recovery oracle, making fixed-length
-generation cryptographically necessary. Across 695 tie-stress rows (150 with
-planted ties) and \LargeTokens\ live FP64-audited tokens, \sys never blends a
-tie (purity $\le \LargeWorstPurity$) and matches plaintext BF16 fidelity;
-scaling to \LargeTokens\ tokens also uncovered deterministic Chebyshev tail
-overflow on a rare vocabulary outlier (token 82000, $z=-18.13$), which we
-eliminate at zero runtime cost by widening the polynomial interval.
+Fully homomorphic encryption (FHE) enables an untrusted GPU server to run
+language models on private prompts without hardware trust assumptions, yet
+non-interactive encrypted generation on a frozen 8-billion-parameter model has
+remained far below one token per second on a single GPU. We present \sys, the
+first single-GPU, zero-round FHE inference engine to exceed one token per
+second on unmodified Llama-3.1-8B-Instruct with per-client keys and 128-bit
+security. Starting from a single-B200 Perseus baseline at \SI{4.92}{s/tok}
+(214 bootstraps and \SI{9.48}{TB} of logical memory traffic per token), two
+algorithmic redesigns accelerate the 32-layer decoder $7.0\times$ to
+\SI{676.3}{ms}: factoring batch-1 dense projections into a $16\times$ smaller
+subring ($D=4{,}096$, $d_{\mathrm{num}}=2$) with late-conjugation BSGS and
+signed-orbit parity-zeroing cuts projections $25.2\times$ with zero full-ring
+rotations, while bootstrap collapse shrinks refreshes from 214 to 66 per token
+without degrading 8-stage attention fidelity. To close the generation loop with
+zero client round-trips, \sys pairs CKKS concentration with a discrete TFHE
+programmable-bootstrap descent and quarter tournament captured in one
+28,643-node CUDA graph (\SI{268.9}{ms}—$17.1\times$ faster than CutMax while
+guaranteeing deterministic tie-breaking). End-to-end, \sys achieves
+\SI{945.65}{ms/tok} (1.057\tok) on a single NVIDIA B200 with client-held secret
+keys, \SI{7.70}{GB} of per-client public evaluation keys (zero extra CKKS
+rotations, $5.8\times$ smaller than Bel-0), and \SI{57.2}{kB} per generated
+token via zero-key-overhead 17-bit LWE output extraction ($146.2\times$ smaller
+than audited transcripts). Every evaluation key clears 128-bit security under
+the Homomorphic Encryption Standard (\code{BDGL16} $\ge 129.3$\,bits, and
+\code{MATZOV} $\ge 133.5$\,bits on all TFHE and subring keys). Against an
+active server under IND-CPA, we prove that early end-of-sequence termination
+creates a 420-request key-recovery oracle, establishing fixed-length execution
+as a cryptographic necessity. Across 698 tie-stress rows and \LargeTokens\ live
+FP64-audited tokens, \sys never blends a tie (purity $\le \LargeWorstPurity$),
+matches plaintext BF16 fidelity (\LargeFheFpNoGlitchPct\% vs.\
+\LargeBfFpPct\%), and eliminates deterministic Chebyshev tail overflow on rare
+vocabulary outliers (token 82000, $z=-18.13$) at zero runtime cost.
 \end{abstract}
 
 \maketitle

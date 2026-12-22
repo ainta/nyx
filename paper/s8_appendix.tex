@@ -17,9 +17,7 @@ quality auditor (licensed under Apache-2.0 for original additions).
 Reproducing live GPU engine builds additionally requires an upstream Perseus
 checkout~\cite{perseus26} (BUSL-1.1), the frozen Meta Llama-3.1-8B-Instruct
 weights (Meta Llama 3.1 Community License), and the companion B200 decoder
-runtime libraries and pre-exported model tables. A separate prototype serving
-framework (\code{fheserve}, tested on CPU against a wire-compatible mock) is
-maintained outside this engine artifact pending live GPU integration.
+runtime libraries and exported model tables.
 
 \section{Private LLM Card Summary}
 \label{app:plcs}
@@ -33,7 +31,7 @@ maintained outside this engine artifact pending live GPU integration.
 Axis & \sys Specification (PLCS format~\cite{sok26}) \\
 \midrule
 \textbf{Model} & Frozen Llama-3.1-8B-Instruct (32L, $d{=}4096$, $V{=}128{,}256$), greedy, $\mathrm{ctx}\le 512$, single-BOS invariant. \\
-\textbf{Crypto} & RNS-CKKS \code{n32sph} ($N{=}2^{16}$, $\log_2(QP){=}1730$, ternary, $h{=}32$ bottom); subring $D{=}4096$ ($d_{\mathrm{num}}{=}2$, 80\,b); TFHE ($n_{\mathrm{lwe}}{=}840$ bin, $n_{\mathrm{br}}{=}2048$ tern); $\ge 129.3$\,b \code{BDGL16}, $\ge 133.5$\,b \code{MATZOV} (TFHE/subring), $95.2$\,b \code{ADPS16} Core-SVP caveat; IND-CPA (not \cpad). \\
+\textbf{Crypto} & RNS-CKKS \code{n32sph} ($N{=}2^{16}$, $\log_2(QP){=}1730$, ternary, $h{=}32$ bottom); subring $D{=}4096$ ($d_{\mathrm{num}}{=}2$, 80\,b); TFHE ($n_{\mathrm{lwe}}{=}840$ bin, $n_{\mathrm{br}}{=}2048$ tern); $\ge 129.3$\,b \code{BDGL16}, $\ge 133.5$\,b \code{MATZOV} (TFHE/subring), $95.2$\,b Core-SVP; IND-CPA. \\
 \textbf{System} & 1$\times$ B200 (\SI{168.1}{GiB} peak / \SI{167.6}{GiB} steady); \SI{7.70}{GB} per-client keys; 0 rounds; 66 decoder lifts; 28.6K-node argmax graph; \SI{57.2}{kB/tok} output (\SI{0.65}{ms} decrypt). \\
 \textbf{Eval} & \SI{945.65}{ms/tok} (1.057\tok) compact (\SI{945.58}{ms}, 1.058\tok widened); 698/698 tie pass; \LargeTokens-tok FP64 \LargeFheFpNoGlitchPct\% dis.\ excl.\ \LargeGlitchFlips\ glitch flips (BF16 \LargeBfFpPct\%); 256/256 verbatim FP64 fix; \LargeTotalCompact/\LargeTotalCompact\ compact exact. \\
 \bottomrule

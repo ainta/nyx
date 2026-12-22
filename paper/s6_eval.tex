@@ -82,11 +82,11 @@ $\approx$\SI{86}{s} for 128 prompt tokens.
 Per Table~\ref{tab:headline}, compact 17-bit LWE output (\SI{57.2}{kB/tok},
 \SI{1.75}{MiB} for 32 tokens) cuts downloads $146.2\times$ relative to audited
 transcripts and $91.4\times$ relative to selector-only CKKS return, with zero
-bytes exchanged during generation. Client CPU decryption takes \SI{20.82}{ms}
-for 32 tokens (\SI{0.65}{ms/tok}) versus 739--\SI{890}{ms} in audited mode.
-Prompt upload remains large at \SI{2.50}{MiB} per token (\SI{320}{MiB} for 128
-tokens) because each prompt token travels as two seeded five-limb selector
-pages; LWE-packed prompt compression is an immediate target for future work.
+bytes exchanged during generation. Client CPU decryption takes \SI{20.82}{ms} for 32 tokens (\SI{0.65}{ms/tok})
+versus 739--\SI{890}{ms} in audited mode. One-shot prompt upload sends two
+seeded five-limb selector pages per token (\SI{2.50}{MiB/tok}, \SI{320}{MiB}
+for 128 tokens), leaving LWE-packed prompt compression as an orthogonal
+front-end optimization (\S\ref{sec:discussion}).
 
 \subsection{Fidelity at Scale}
 \label{sec:fidelity}
@@ -261,14 +261,18 @@ CutMax~\cite{cutmax25}     & 152K argmax    & 1$\times$ H100         & --- & \SI
 than full end-to-end encrypted execution.
 \end{table*}
 
-Table~\ref{tab:compare} situates \sys alongside prior systems without dividing
-Bel-0's 8-GPU latency by eight. Bel-0 leads substantially in 8-GPU raw decode
-(1.7 vs.\ 1.057\tok), batched prefill (\SI{4.8}{s} vs.\ \SI{86}{s}), prompt
-upload ($\approx$\SI{0.5}{MB} vs.\ \SI{320}{MiB}), and FP64 fidelity (0.028\%
-over 304K tokens vs.\ our \LargeFheFpNoGlitchPct\% over \LargeTokens\ tokens).
-Conversely, \sys demonstrates per-client-keyed, zero-round Llama-3.1-8B decode
-above 1.05\tok on a \emph{single} B200 (compared to Bel-0's Appendix Fig.~9
-estimate of $\approx 0.2$\tok/user for eight users sharing one B200) with
-$5.8\times$ smaller per-client evaluation keys (\SI{7.70}{GB} vs.\ $\approx$\SI{45}{GB}).
-Against academic 128K--152K argmax circuits, our hybrid argmax runs $17.1\times$
-faster than CutMax~\cite{cutmax25} while guaranteeing deterministic tie-breaking.
+Table~\ref{tab:compare} situates \sys alongside prior encrypted LLM systems and
+large-vocabulary argmax circuits. \sys is the first system to cross 1\tok
+non-interactively on a frozen 8B-parameter LLM using a \emph{single} GPU and
+per-client keys: it accelerates single-GPU Llama-3-8B decoding $5.2\times$ over
+our B200 port of Perseus ($6.5\text{--}8.2\times$ over published Perseus on RTX
+PRO 6000) while eliminating all per-token client round-trips, and runs
+$17.1\times$ faster than CutMax~\cite{cutmax25} on 128K-class argmax while
+guaranteeing deterministic tie-breaking with zero extra CKKS rotation keys.
+Compared to Belfort's closed-source 8-GPU Bel-0 preview~\cite{bel0}, \sys
+delivers 1.057\tok on a single B200 (versus Bel-0's Appendix Fig.~9 estimate of
+$\approx 0.2$\tok/user for eight tenants sharing one B200) with $5.8\times$
+smaller per-client evaluation keys (\SI{7.70}{GB} vs.\ $\approx$\SI{45}{GB}),
+whereas Bel-0 achieves higher 8-GPU raw throughput (1.7\tok), batched prefill
+(\SI{4.8}{s} vs.\ \SI{86}{s}), compressed prompt upload ($\approx$\SI{0.5}{MB}),
+and 0.028\% FP64 disagreement over 304K tokens.

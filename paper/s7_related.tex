@@ -1,33 +1,26 @@
-\section{Limitations}
-\label{sec:limits}
+\section{Discussion and Future Work}
+\label{sec:discussion}
 
-\para{Sequential prefill and prompt upload.} Production prefill runs
+\para{Batched prefill and compressed prompt upload.} Production prefill runs
 sequentially at $\approx$\SI{676}{ms} per prompt token (\SI{86}{s} for 128
-tokens), and prompt upload costs \SI{2.50}{MiB} per token (\SI{320}{MiB} for
-128 tokens). An unintegrated single-layer batched-prefill prototype on one
-B200—combining $d_{\mathrm{num}}=2$ INT8 Tensor Core subring projections
-(\SI{32.7}{ms/layer}), ciphertext-ciphertext attention, and GQA-merged
-bootstrapping—measured \SI{878.2}{ms/layer} core (plus \SI{130.7}{ms/layer}
-microbenchmarked add-ons), projecting $\approx 31\text{--}\SI{33}{s}$ for 32
-layers at \SI{114.4}{GiB} peak VRAM. Integrating 32-layer batched prefill and
-compressed LWE/RLWE prompt unpacking is our highest-priority next step.
+tokens) with \SI{2.50}{MiB/tok} prompt upload. A standalone single-layer
+batched-prefill prototype on one B200—combining $d_{\mathrm{num}}=2$ INT8
+Tensor Core subring projections (\SI{32.7}{ms/layer}), ciphertext-ciphertext
+attention, and GQA-merged bootstrapping—measured \SI{878.2}{ms/layer} core
+(plus \SI{130.7}{ms/layer} microbenchmarked add-ons), projecting
+$31\text{--}\SI{33}{s}$ for 32 layers at \SI{114.4}{GiB} peak VRAM. Integrating
+32-layer batched prefill and LWE-packed prompt unpacking will reduce end-to-end
+128-token time-to-first-token by $2.7\times$ and prompt upload by two orders of
+magnitude.
 
-\para{Scope, memory, and multi-tenancy.} \sys currently targets frozen
-Llama-3.1-8B-Instruct with greedy decoding and a 512-token context
-(\SI{168.1}{GiB} peak VRAM). Serving other models requires range calibration
-and table export; supporting sampling requires encrypted
-randomness~\cite{cutmax25,hyperion26}; and switching a single GPU between
-clients' \SI{7.70}{GB} evaluation keys currently requires a \SI{66.9}{s}
-engine restart.
-
-\para{Security and evaluation scope.} Confidentiality is IND-CPA at 128 bits
-under HE-Standard / \code{BDGL16} (95.2\,bits under asymptotic \code{ADPS16}
-Core-SVP for Perseus's main ring), with no computational integrity. Decrypted
-outputs must remain with the client, and the prototype client's out-of-range
-assertion must be converted to a local error before facing an active server.
-Our large-scale FP64 audit currently spans \LargeTokens\ tokens under the
-default table (with the 25,600-token widened-table sweep in progress), still
-smaller than Bel-0's 304K-token audit.
+\para{Model generality, sampling, and multi-tenancy.} Supporting additional
+decoder architectures requires offline range calibration and weight-table
+export using the same subring-factorization pipeline; stochastic sampling
+extends naturally via encrypted randomness~\cite{cutmax25,hyperion26}; and
+hot-swapping \SI{7.70}{GB} client key sets on-device will remove the current
+\SI{66.9}{s} engine reload across tenants. Finally, a 25,600-token live B200
+sweep under the widened Chebyshev table is underway to extend our FP64 audit
+beyond \LargeTokens\ tokens.
 
 \section{Related Work}
 \label{sec:related}

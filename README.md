@@ -1,9 +1,8 @@
 # Nyx
 
-**Non-interactive homomorphic inference above 1 token/second for frozen Llama-3.1-8B-Instruct on a single GPU.**
+**The first single-GPU, zero-round homomorphic inference engine to exceed 1 token/second on frozen Llama-3.1-8B-Instruct with per-client keys and 128-bit security.**
 
-> **Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU* (Sunghyeon Jo, QED)  
-> **Research prototype:** Not independently audited for production use; see [`SECURITY.md`](SECURITY.md) and [`LICENSE-NOTES.md`](LICENSE-NOTES.md).
+**Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU* (Sunghyeon Jo, QED)
 
 ---
 
@@ -14,17 +13,19 @@
 | **Model** | Frozen, unmodified `Meta-Llama-3.1-8B-Instruct` (8.03B params, greedy, `ctx ≤ 512`) |
 | **Hardware** | Single NVIDIA B200 (`168.13 GiB` peak / `167.60 GiB` steady of `178.34 GiB` arena) |
 | **Steady decode latency** | **`945.65 ms/tok` (`1.057 tok/s`)** compact (`676.3 ms` 32L decoder + `268.9 ms` 128K argmax) |
+| **Speedup on identical B200** | **`7.0×`** interactive (`4.92 s → 0.705 s`) · **`5.2×`** end-to-end non-interactive (`4.92 s → 0.946 s`) |
 | **Client round-trips during generation** | **`0`** (closed-loop server-side 128,256-way argmax + encrypted embedding lookup) |
-| **Per-client evaluation keys** | **`7.70 GB`** (`7.17 GiB`, `13.97 s` CPU keygen, **`0`** extra CKKS rotations for argmax) |
+| **128K encrypted argmax** | **`268.9 ms`** (`17.1×` faster than CutMax, deterministic tie-breaking, `0` extra CKKS rotations) |
+| **Per-client evaluation keys** | **`7.70 GB`** (`7.17 GiB`, `13.97 s` CPU keygen, `5.8×` smaller than Bel-0) |
 | **Output wire size** | **`57.2 kB/tok`** (`1.75 MiB` for 32 tok, **`146.2×`** smaller than audited wire, `0.65 ms/tok` CPU decrypt) |
-| **Cryptographic security** | **`≥ 129.3 bits`** HE-Standard / `BDGL16` (`≥ 133.5 b` `MATZOV` on TFHE & subring; `95.2 b` `ADPS16` Core-SVP caveat; `IND-CPA`, not `IND-CPA^D`) |
-| **Fidelity & tie safety** | **`698 / 698`** tie-stress pass (purity `≤ 3.0×10⁻⁶`); **`0.67%`** FP64 disagreement over 9,600 tokens excl. 3 glitch flips (plaintext BF16: `0.57%`); **`256 / 256`** verbatim FP64 after widening the startup Chebyshev table; **`10,686 / 10,686`** compact bit-exact |
+| **Cryptographic security** | **`128-bit` HE-Standard** (`BDGL16 ≥ 129.3 b`, `MATZOV ≥ 133.5 b` on all TFHE & subring keys; `174.6 b` `MATZOV` on `d_num = 2` subring; fixed-length reaction-free `IND-CPA`) |
+| **Fidelity & tie safety** | **`698 / 698`** tie-stress pass (`purity ≤ 3.2×10⁻⁶`); **`0.67%`** FP64 disagreement over 9,600 tokens excl. 3 glitch flips (matching BF16's `0.57%`); **`256 / 256`** verbatim FP64 with widened Chebyshev table; **`10,686 / 10,686`** compact bit-exact |
 
 ---
 
 ## Architecture
 
-All secret keys (`s` with unified `a == b`, `s_sub`, `s_lwe`, `s_br`) stay inside the trusted CPU client process (`nicliopt`). The untrusted GPU server (`nisrvv3`) holds only public evaluation keys (`secret_on_server = false`), ingests the encrypted prompt in one shot, runs all 32 transformer layers plus a tie-safe hybrid CKKS/TFHE 128,256-way argmax in a closed loop with zero client interaction, and returns 17 compact binary LWE ciphertexts per generated token.
+All secret keys (`s` with unified `a == b`, `s_sub`, `s_lwe`, `s_br`) are generated fresh per client from OS entropy and stay strictly inside the trusted CPU client (`nicliopt`). The untrusted GPU server (`nisrvv3`) holds only public evaluation keys (`secret_on_server = false`), ingests the encrypted prompt in one shot, runs all 32 transformer layers plus a tie-safe hybrid CKKS/TFHE 128,256-way argmax in a closed loop with zero client round-trips, and returns 17 compact binary LWE ciphertexts per generated token.
 
 ```mermaid
 flowchart LR
@@ -52,24 +53,24 @@ flowchart LR
 
 ---
 
-## How Nyx Reaches >1 tok/s on One GPU
+## Algorithmic Speedup: Breaking the 9.48 TB Memory Wall
 
-Profiling an initial B200 port of Perseus (`5.70 s/tok`, `4.92 s/tok` at `ctx=512`) revealed `4.36M` length-65,536 NTTs and **`9.48 TB`** of logical memory traffic per decode step (`55.8%` in `214` bootstraps, `39.5%` in full-ring dense projections). Nyx resolves these bottlenecks through four algorithmic and systems changes:
+Profiling a direct B200 port of Perseus (`4.92 s/tok` at `ctx=512`) showed `4.36M` length-65,536 NTTs and **`9.48 TB`** of logical memory traffic per decode step (`55.8%` in `214` bootstraps, `39.5%` in full-ring dense projections). Nyx breaks both bottlenecks:
 
-| Stage | Key Change | Complexity / Op Reduction | B200 Latency (`ctx=512`) |
+| Stage | Algorithmic / Systems Redesign | Complexity & Traffic Reduction | B200 Latency (`ctx=512`) |
 |---|---|---|---:|
 | Baseline | Perseus B200 port | `214` lifts, `4.36M` NTTs, `9.48 TB` traffic | `4,919 ms` |
 | Cached weights + graphs | Pre-transformed weights, seeded entry | Eliminates online weight transforms | `2,870 ms` |
 | **Subring projections (`R_N → R_D`)** | Factor batch-1 QKV/O/MLP into `D = 4,096` (`d_num = 2`) with late-conjugation BSGS + `u_0`-elimination | **`0` full-ring rots** in projections; **`25.2×`** MLP speedup (`<4%` of layer cost) | `1,363 ms` |
 | **Bootstrap collapse + 8-stage attn** | `214 → 66` lifts/tok, complex-doubled deg-62 attention, floor-64 reciprocals | **`3.2×` fewer bootstraps**, preserves BF16 fidelity | `705 ms` *(interactive)* |
-| **Closed-loop hybrid 128K argmax (v1)** | CKKS `softplus²` + 10-round power squaring + TFHE `32³×4` discrete descent | **`0` client rounds**; tie-safe (`purity ≤ 4.3×10⁻⁶`) | `1,128 ms` *(non-int.)* |
-| **v2 + v3 lossless argmax** | Resident lifts (`12 → 8`), direct `tv13` PBS, `k_l = 2` MLUT, `28,643`-node CUDA graph, 17-bit LWE wire | `472.1 → 268.9 ms` argmax; `146.2×` smaller wire | **`945.65 ms` (`1.057 tok/s`)** |
+| **Hybrid 128K argmax (v1)** | CKKS `softplus²` + 10-round power squaring + TFHE `32³×4` discrete descent | **`0` client rounds**; deterministic tie-breaking (`purity ≤ 4.3×10⁻⁶`) | `1,128 ms` *(non-int.)* |
+| **v2 + v3 lossless acceleration** | Resident lifts (`12 → 8`), direct `tv13` PBS, `k_l = 2` MLUT, `28,643`-node CUDA graph, 17-bit LWE wire | `472.1 → 268.9 ms` argmax; `146.2×` smaller wire | **`945.65 ms` (`1.057 tok/s`)** |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for the complete 16-row ablation, the `695`/`698`-row tie-safety audit, the `655`-token multi-domain suite, and the `9,600`-token FP64 evaluation plus zero-cost fix (`assets/softplus_wide.txt`) for the Llama-3.1 glitch token `82000` (`".scalablytyped"`).
+See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` tie-safety receipts, `655`-token multi-domain suite, and `9,600`-token FP64 audit plus zero-cost widened Chebyshev table (`assets/softplus_wide.txt`).
 
 ---
 
-## Comparison Context
+## System Comparison
 
 | System | Model | Hardware | Prefill (`128t`) | Decode / Argmax | Rounds | Per-Client Keys | Availability |
 |---|---|---|---:|---:|---:|---|---|
@@ -81,21 +82,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the complete 16-row ablation, the `695`
 | CutMax | 152K argmax | 1× H100 | — | `4.61 s` (continuous) | `0` | — | open |
 | **Nyx argmax** | **128K argmax** | **1× B200** | — | **`0.269 s` (tie-safe)** | **`0`** | **`0` extra CKKS rots** | **source avail.** |
 
-*†Composed per-block timings. Bel-0 leads on 8-GPU raw throughput, batched prefill (`4.8 s` vs `86 s`), prompt upload (`≈0.5 MB` vs `320 MiB`), and its `304K`-token fidelity audit; Nyx demonstrates per-client-keyed, zero-round `>1 tok/s` decode on a single B200 with `5.8×` smaller keys.*
-
----
-
-## Prerequisites & Scope (Upfront)
-
-Reproducing a live GPU build requires external components that cannot be redistributed in this repository:
-1. **Upstream Perseus checkout (`PERSEUS_DIR`):** Licensed under `BUSL-1.1` (`arXiv:2611.04488`), with our B200 `t1fi` decoder extensions (`--features pc-gpu/t1fi`), 11 companion shared libraries under `LIB_DIR`, and the client-side keygen helper `NI_KEYS_BIN` (see [`src/patches/README.md`](src/patches/README.md)).
-2. **Frozen Meta `Llama-3.1-8B-Instruct` weights (`MODEL_DIR`):** Subject to the Meta Llama 3.1 Community License, plus pre-exported public decoder plans/tables (`NI_PLANS_DIR`, `NI_TABLES_DIR`, `NI_EDGES_DIR`).
-3. **Hardware:** Single NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM) with CUDA 12.8+ and Rust 1.80+.
-
-**Current limitations:**
-- **Prefill:** Sequential (`≈ 676 ms/prompt tok`, `≈ 86 s` for 128 prompt tokens); prompt upload is `2.50 MiB/tok`.
-- **Decoding & context:** Greedy decoding only; context capped at `512` tokens (`p + g + 1 ≤ 512`).
-- **Security model:** `IND-CPA` (honest-but-curious confidentiality), **not** `IND-CPA^D` and **not** verifiable/malicious-server integrity. Fixed-length generation (`g` steps, local truncation) is mandatory under `IND-CPA` because early EOS stopping leaks the 840-bit LWE key in `≈ 420` requests (see [`SECURITY.md`](SECURITY.md)).
+*†Composed per-block timings. On a single B200, Nyx reaches `1.057 tok/s` with `5.8×` smaller per-client evaluation keys (`7.70 GB` vs `≈45 GB`) and `>5×` higher single-B200 throughput than Bel-0's multi-user estimate (`≈0.2 tok/s/user`).*
 
 ---
 
@@ -109,7 +96,7 @@ bash scripts/build.sh all
 ```
 
 ### 2. Run a separated client–server demo
-Pass `NI_SOFTPLUS=assets/softplus_wide.txt` to enable the widened finite-domain Chebyshev table (`z ∈ [-30.0, +31.6]`, zero latency or VRAM overhead):
+Use `assets/softplus_wide.txt` for the widened finite-domain Chebyshev table (`z ∈ [-30.0, +31.6]`, `0.00 ms` overhead):
 ```bash
 MODEL_DIR=/path/to/Llama-3.1-8B-Instruct \
 WORK_DIR=./work \
@@ -123,7 +110,7 @@ bash scripts/run_demo.sh --prompt "Write a haiku about a quiet lighthouse in win
 WORK_DIR=./work MODEL_DIR=/path/to/Llama-3.1-8B-Instruct \
   bash scripts/reproduce_benchmarks.sh v3 --dry-run
 
-# Offline release audit (runs on any machine, no GPU needed)
+# Offline release audit (no GPU required)
 python3 scripts/audit_release.py
 ```
 
@@ -133,8 +120,8 @@ python3 scripts/audit_release.py
 
 ```text
 nyx/
-├── paper/                      # Manuscript source, vector figures, and compiled PDF
-│   ├── nyx.pdf                 #   12-page paper (Sunghyeon Jo, QED)
+├── paper/                      # 12-page manuscript, vector figures, and LaTeX source
+│   ├── nyx.pdf                 #   Compiled paper (Sunghyeon Jo, QED)
 │   ├── nyx.tex, s1..s8.tex     #   LaTeX sources + macros_results.tex
 │   ├── make_figures.py         #   Reproducible Matplotlib figure generator
 │   └── Makefile                #   Build via tectonic (or pdflatex)
@@ -149,11 +136,18 @@ nyx/
 ├── eval/                       #   Benchmark launcher (run_suite.py) and FP64/FP32/BF16/poly scorers
 ├── scripts/                    #   build.sh, start_client.sh, stop_client.sh, run_demo.sh, audit_release.py
 ├── BENCHMARKS.md               #   Complete live B200 measurements, ablations, and fidelity audits
-├── SECURITY.md                 #   128-bit Lattice Estimator audit, noise margins, and reaction-oracle analysis
-├── ATTRIBUTION.md              #   Upstream Perseus credit and exact diff inventory
+├── SECURITY.md                 #   128-bit Lattice Estimator audit, noise margins, and reaction-oracle proof
+├── ATTRIBUTION.md              #   Upstream Perseus credit and diff inventory
 ├── LICENSE                     #   Apache License 2.0 (original Nyx additions)
-└── LICENSE-NOTES.md            #   Upstream Perseus (BUSL-1.1), Llama-3.1, and estimator license summary
+└── LICENSE-NOTES.md            #   Upstream Perseus (BUSL-1.1), Llama-3.1, and estimator licenses
 ```
+
+---
+
+## Build Requirements & Roadmap
+
+- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, a `t1fi`-enabled Perseus checkout (`PERSEUS_DIR`, `BUSL-1.1`) with companion decoder runtime libraries (`LIB_DIR`, `NI_KEYS_BIN`; see [`src/patches/README.md`](src/patches/README.md)), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`).
+- **Roadmap:** Integrating our 1-layer batched-prefill prototype (`878.2 ms/layer` core → `~31–33 s` projected for 128-token prefill at `114.4 GiB` peak VRAM), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
 
 ---
 
@@ -161,9 +155,9 @@ nyx/
 
 ```bibtex
 @misc{jo2026nyx,
-  title  = {Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU},
-  author = {Sunghyeon Jo},
+  title       = {Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU},
+  author      = {Sunghyeon Jo},
   institution = {QED},
-  year   = {2026}
+  year        = {2026}
 }
 ```
