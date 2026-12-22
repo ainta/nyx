@@ -10,14 +10,15 @@ arena VRAM, CUDA-graph state), and $g$ tokens of $17\cdot 841\cdot 4 =
 57{,}188$\,bytes. Audited mode (mode 3) additionally returns encrypted
 selectors and logits (\SI{8.05}{MiB/tok}) for offline KL/RMSE verification.
 
-\para{Artifact and reproducibility.} The \sys repository contains the portable
-Rust/CUDA engine sources, Perseus TFHE serialization and LWE patches, default
-and widened Chebyshev tables, build/reproduction scripts, and the offline
-quality auditor (licensed under Apache-2.0 for original additions).
-Reproducing live GPU engine builds additionally requires an upstream Perseus
-checkout~\cite{perseus26} (BUSL-1.1), the frozen Meta Llama-3.1-8B-Instruct
-weights (Meta Llama 3.1 Community License), and the companion B200 decoder
-runtime libraries and exported model tables.
+\para{Artifact and reproducibility.} The \sys repository bundles the complete
+Rust/CUDA engine sources, all 12 companion CUDA/C++ decoder libraries and
+client subring keygen helper, unified patches against stock upstream
+Perseus~\cite{perseus26} (commit \code{d9783ed8}), public polynomial/rotation
+schedule plans, default and widened Chebyshev tables, end-to-end build and
+reproduction scripts, and the offline quality auditor (licensed under
+Apache-2.0 for original additions). Building and running on GPU requires only a
+stock upstream Perseus checkout (BUSL-1.1) and the frozen Meta
+Llama-3.1-8B-Instruct weights (Meta Llama 3.1 Community License).
 
 \section{Private LLM Card Summary}
 \label{app:plcs}

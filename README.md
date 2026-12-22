@@ -88,11 +88,13 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 
 ## Quickstart
 
-### 1. Build CUDA kernels, GPU server, and CPU client
+### 1. Clone stock upstream Perseus & build everything end-to-end
+`scripts/build.sh all` mirrors stock Perseus (`d9783ed8`) read-only, applies Nyx's `t1fi` and TFHE patches automatically, and compiles the CPU client keygen helper (`keys`), all 12 CUDA/C++ decoder libraries, `nisrvv3`, and `nicliopt`:
 ```bash
-PERSEUS_DIR=/path/to/perseus_t1fi \
-WORK_DIR=./work \
-bash scripts/build.sh all
+git clone https://github.com/gladia-research-group/perseus.git /path/to/perseus
+git -C /path/to/perseus checkout d9783ed81bae6c7dfea8335fb7c16590d51de375
+
+PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh all
 ```
 
 ### 2. Run a separated client–server demo
@@ -126,13 +128,15 @@ nyx/
 │   ├── make_figures.py         #   Reproducible Matplotlib figure generator
 │   └── Makefile                #   Build via tectonic (or pdflatex)
 ├── src/
-│   ├── server/                 #   GPU server (ni_server_opt.rs) + CUDA kernels (hs_opt/gs_lift/gs_write.cu)
+│   ├── server/                 #   GPU server (ni_server_opt.rs) + attention CUDA kernels (libt1hs_opt.so)
 │   ├── client/                 #   Separated CPU client daemon (ni_client_opt.rs)
-│   └── patches/                #   Minimal Perseus patches (pc_tfhe_ser.patch, pc_gpu_tfhe.patch, stream_v2/)
+│   ├── decoder/                #   All 11 companion CUDA/C++ decoder libs + client keygen helper (keys.cpp)
+│   └── patches/                #   Clean patches vs. stock Perseus d9783ed8 (perseus_t1fi, pc_tfhe_ser, pc_gpu_tfhe)
 ├── assets/
 │   ├── softplus.txt            #   Default degree-19 Chebyshev table (z in [-15.7, +26.1])
 │   ├── softplus_wide.txt       #   Widened glitch-safe table (z in [-30.0, +31.6], 0 ms overhead)
-│   └── arg_rots.json           #   Audited 48 argmax rotation steps (strict subset of 71 decoder rots)
+│   ├── arg_rots.json           #   Audited 48 argmax rotation steps (strict subset of 71 decoder rots)
+│   └── plans/                  #   Public decoder polynomial & rotation schedules (gm/share/gs/gi/hs/tail16/ft_joint)
 ├── eval/                       #   Benchmark launcher (run_suite.py) and FP64/FP32/BF16/poly scorers
 ├── scripts/                    #   build.sh, start_client.sh, stop_client.sh, run_demo.sh, audit_release.py
 ├── BENCHMARKS.md               #   Complete live B200 measurements, ablations, and fidelity audits
@@ -146,7 +150,7 @@ nyx/
 
 ## Build Requirements & Roadmap
 
-- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, a `t1fi`-enabled Perseus checkout (`PERSEUS_DIR`, `BUSL-1.1`) with companion decoder runtime libraries (`LIB_DIR`, `NI_KEYS_BIN`; see [`src/patches/README.md`](src/patches/README.md)), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`).
+- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, `keys`, and all structural schedule plans are bundled directly in this repository.
 - **Roadmap:** Integrating our 1-layer batched-prefill prototype (`878.2 ms/layer` core → `~31–33 s` projected for 128-token prefill at `114.4 GiB` peak VRAM), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
 
 ---

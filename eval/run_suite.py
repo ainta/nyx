@@ -98,7 +98,7 @@ def stage_server_site(site: Path, lab: Path) -> None:
     stage_base_env = os.environ.get("NI_STAGE_BASE")
     fo_overlay_env = os.environ.get("NI_FO_OVERLAY")
     tables_dir = Path(os.environ.get("NI_TABLES_DIR", str(REPO_ROOT / "tables")))
-    plans_dir = Path(os.environ.get("NI_PLANS_DIR", str(REPO_ROOT / "plans")))
+    plans_dir = Path(os.environ.get("NI_PLANS_DIR", str(REPO_ROOT / "assets/plans")))
 
     if stage_base_env:
         stock = Path(stage_base_env)
