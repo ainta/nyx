@@ -1,6 +1,6 @@
 # Security, Key Inventory & Noise-Margin Audit
 
-Nyx enforces strict client–server key separation (`secret_on_server = false`), clears **128-bit Homomorphic Encryption Standard security** across every active evaluation key (with `133.5–261.5 bits` under `MATZOV` on every Nyx-introduced subring and TFHE parameter set), proves **fixed-length execution** against active reaction attacks, and verifies **`> 29×`** discrete output noise margins across `10,686` live B200 tokens.
+Nyx enforces strict client–server key separation (`secret_on_server = false`), clears **128-bit Homomorphic Encryption Standard security** across every active evaluation key (with `133.5–261.5 bits` under `MATZOV` on every Nyx-introduced subring and TFHE parameter set), proves **fixed-length execution** against active reaction attacks, and verifies **`> 29×`** discrete output noise margins across `36,382` live B200 tokens.
 
 ---
 
@@ -48,7 +48,7 @@ Every lattice parameter set was verified offline using [`malb/lattice-estimator`
 | **`pc-tfhe` `RepackRing`** | `65,536` | `56.0` (`q0`) | Uniform ternary | `4.0` | **`∞`** (`1753`) | **`∞`** | **`∞`** | **PASS** |
 | *Rejected control: subring `d_num = 1`* | `4,096` | `108.0` | Uniform ternary | `3.2` | `128.46 b` (`329`) | *`126.87 b`* (`328`) | `96.94 b` | *Rejected* |
 
-### 2.2 Prototype Batched-Prefill Components (Single-Layer Reference)
+### 2.2 32-Layer Batched-Prefill Components (`src/prefill/`)
 
 | Component | Dimension `n` | Modulus ($\log_2$) | Secret `Xs` | Noise $\sigma$ | `BDGL16` (min) | `MATZOV` (min) | `ADPS16` Core-SVP | Status |
 |---|---:|---:|---|---:|---:|---:|---:|---|
@@ -61,11 +61,11 @@ Every lattice parameter set was verified offline using [`malb/lattice-estimator`
 
 | Stage / Decision Boundary | Measured / Model Noise $\sigma$ | Decision Half-Margin | Safety Margin | Empirical Verification |
 |---|---:|---:|---:|---|
-| **32L 8-stage CKKS noise vs exact `poly`** | Logit RMSE `0.049` (`KL_poly = 1.9×10⁻⁴` over 9,600 tok) | — | — | `0` non-finite across `10,686` live tokens + `698` tie-stress rows |
-| **`pc-tfhe` LWE switch (`n_lwe = 840`)** | `σ ≈ 6.0×10⁻³` torus units | `0.05` (`wide_norm` step `0.10`) | **`8.3σ`** (`p_fail ≈ 10⁻¹⁶`) | `0` misclassifications across `698` lab rows + `10,686` live tokens |
+| **32L 8-stage CKKS noise vs exact `poly`** | Logit RMSE `0.049` (`KL_poly = 1.97×10⁻⁴` over 25,600 tok) | — | — | `0` non-finite across `36,382` live tokens + `698` tie-stress rows |
+| **`pc-tfhe` LWE switch (`n_lwe = 840`)** | `σ ≈ 6.0×10⁻³` torus units | `0.05` (`wide_norm` step `0.10`) | **`8.3σ`** (`p_fail ≈ 10⁻¹⁶`) | `0` misclassifications across `698` lab rows + `36,382` live tokens |
 | **Direct single-PBS `tv13` (`r = 5..9`)** | `σ ≈ 6.0×10⁻³` input; `3.5×10⁻⁴` output | `S2 ∈ [0.013, 0.64]` (`a ∈ [0.5, 7.5]`) | Bounded (`S2 ≤ 0.810 < 1.15`) | `698 / 698` tie-stress pass + `10 / 10` pre-flight gates (`26,240` tok) |
-| **Stage E discrete descent & quarter tournament** | After `2×` cubic polish: `(3.5×10⁻⁴)⁴ ≈ 1.5×10⁻¹⁴` | `0.045` (`f/g`) / `0.125` (quarter) | **`> 7.5σ` / `> 20σ`** | Worst purity `max|e - 1_k| ≤ 4.30×10⁻⁶` across `9,600` tokens (`≤ 3.2×10⁻⁶` on ties); `0` blends |
-| **Compact 17-bit `s_lwe` output (`mode 2/3`)** | Measured `worst_bit_err = 0.01712` (`σ ≈ 0.0035`) | `0.50` (`val > 0.5`) | **`> 29×` worst-case** | **`10,686 / 10,686` (`100.0%`) bit-exact**, `0` bit flips |
+| **Stage E discrete descent & quarter tournament** | After `2×` cubic polish: `(3.5×10⁻⁴)⁴ ≈ 1.5×10⁻¹⁴` | `0.045` (`f/g`) / `0.125` (quarter) | **`> 7.5σ` / `> 20σ`** | Worst purity `max|e - 1_k| ≤ 4.47×10⁻⁶` across `25,600` tokens (`≤ 3.2×10⁻⁶` on ties); `0` blends |
+| **Compact 17-bit `s_lwe` output (`mode 2/3`)** | Measured `worst_bit_err = 0.01633` in 25.6K (`0.01712` overall) | `0.50` (`val > 0.5`) | **`> 29×` worst-case** | **`36,382 / 36,382` (`100.0%`) bit-exact**, `0` bit flips |
 
 ---
 

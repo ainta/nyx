@@ -76,9 +76,10 @@ probability $\approx 10^{-16}$ per lookup), $0.045$ in Stage-E class flags
 polishing steps compress PBS noise ($\sigma\approx 3.5\times 10^{-4}$) to
 $(3.5\times 10^{-4})^4\approx 1.5\times 10^{-14}$, yielding empirical one-hot
 purity $\le \LargeWorstPurity$. The 17 compact output bits decode against
-threshold $0.5$ with worst observed error $\LargeWorstBitErr$
-($>29\times$ margin), giving \LargeTotalCompact/\LargeTotalCompact\ (100\%)
-bit-exact decoding with zero flipped bits across all live B200 runs.
+threshold $0.5$ with worst observed error $\LargeWorstBitErr$ in the
+\LargeTokens-token sweep (0.0171 across all runs, $>29\times$ margin), giving
+\LargeTotalCompact/\LargeTotalCompact\ (100\%) bit-exact decoding with zero
+flipped bits across all live B200 runs.
 
 These margins protect the discrete stages only. Upstream CKKS logits carry
 $\approx 0.05$ RMS error, so near-tied token flips correlate with encryption

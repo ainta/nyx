@@ -124,14 +124,20 @@ hardware. We make four contributions:
   reaching \SI{945.65}{ms/tok} (1.057\tok) end-to-end. Linearly aggregating the
   Stage-E indicators emits 17 binary LWE ciphertexts (\SI{57.2}{kB/tok},
   $146.2\times$ smaller than audited transcripts) with zero new keys.
-\item \textbf{Finite-domain safety audit at scale} (\S\ref{sec:glitch}).
-  Scaling live FP64 evaluation to \LargeTokens\ autonomous tokens exposed
-  deterministic Chebyshev tail overflow on a rare vocabulary outlier (Llama-3.1
-  glitch token 82000, $z=-18.13$) despite pristine server logits. We eliminate
-  it at zero latency or VRAM cost by widening the startup polynomial interval
-  ($z\in[-30.0,+31.6]$, verified on 698 tie-stress rows, 256/256 live verbatim
-  FP64 tokens at 1.058\tok, and 26,240 pre-flight tokens) and bound every
-  remaining finite-domain constant in the circuit.
+\item \textbf{Finite-domain safety audit across \LargeTokens\ live tokens and
+  32-layer batched prefill} (\S\ref{sec:fidelity}--\S\ref{sec:prefill32}).
+  Scaling live FP64 evaluation to \DefTokens\ tokens uncovered deterministic
+  Chebyshev tail overflow on Llama-3.1's glitch token 82000 ($z=-18.13$).
+  Widening the startup polynomial interval ($z\in[-30.0,+31.6]$) eliminates it
+  at zero latency or VRAM cost: a complete \LargeTokens-token live B200 sweep
+  (200 prompts $\times$ 128 tokens) records zero glitches (pure FHE vs.\
+  \code{poly} $\max\Delta=\LargeFhePolyMaxGap$), 100\% compact LWE exactness,
+  and outperforms plaintext BF16 in free-running FP64 parity
+  (\LargeFrFhePct\% vs.\ \LargeFrBfPct\%). We further integrate continuous
+  32-layer zero-shortcut batched 128-token encrypted prefill (\SI{70.0}{s}
+  compute, \SI{138.2}{GiB} VRAM) with zero-decrypt homomorphic KV-cache
+  handoff directly into \sys's non-interactive decoder (\SI{106.3}{s} joint
+  $128\to 32$ compute, 1.058\tok decode).
 \item \textbf{128-bit security audit and reaction-oracle analysis}
   (\S\ref{sec:security}). Every active evaluation key clears 128-bit security
   under the Homomorphic Encryption Standard / \code{BDGL16} sieving model

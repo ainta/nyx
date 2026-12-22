@@ -34,6 +34,6 @@ Axis & \sys Specification (PLCS format~\cite{sok26}) \\
 \textbf{Model} & Frozen Llama-3.1-8B-Instruct (32L, $d{=}4096$, $V{=}128{,}256$), greedy, $\mathrm{ctx}\le 512$, single-BOS invariant. \\
 \textbf{Crypto} & RNS-CKKS \code{n32sph} ($N{=}2^{16}$, $\log_2(QP){=}1730$, ternary, $h{=}32$ bottom); subring $D{=}4096$ ($d_{\mathrm{num}}{=}2$, 80\,b); TFHE ($n_{\mathrm{lwe}}{=}840$ bin, $n_{\mathrm{br}}{=}2048$ tern); $\ge 129.3$\,b \code{BDGL16}, $\ge 133.5$\,b \code{MATZOV} (TFHE/subring), $95.2$\,b Core-SVP; IND-CPA. \\
 \textbf{System} & 1$\times$ B200 (\SI{168.1}{GiB} peak / \SI{167.6}{GiB} steady); \SI{7.70}{GB} per-client keys; 0 rounds; 66 decoder lifts; 28.6K-node argmax graph; \SI{57.2}{kB/tok} output (\SI{0.65}{ms} decrypt). \\
-\textbf{Eval} & \SI{945.65}{ms/tok} (1.057\tok) compact (\SI{945.58}{ms}, 1.058\tok widened); 698/698 tie pass; \LargeTokens-tok FP64 \LargeFheFpNoGlitchPct\% dis.\ excl.\ \LargeGlitchFlips\ glitch flips (BF16 \LargeBfFpPct\%); 256/256 verbatim FP64 fix; \LargeTotalCompact/\LargeTotalCompact\ compact exact. \\
+\textbf{Eval} & \SI{945.65}{ms/tok} (1.057\tok) compact (\SI{945.58}{ms}, 1.058\tok widened); \SI{70.0}{s} 32L batched 128t prefill (\SI{106.3}{s} joint $128\to 32$); 698/698 tie pass; \LargeTokens-tok FP64 \LargeFheFpPct\% TF dis.\ (BF16 \LargeBfFpPct\%), \LargeFrFhePct\% FR exact (BF16 \LargeFrBfPct\%); \LargeTotalCompact/\LargeTotalCompact\ compact exact. \\
 \bottomrule
 \end{tabular}

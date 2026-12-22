@@ -66,11 +66,18 @@ the Homomorphic Encryption Standard (\code{BDGL16} $\ge 129.3$\,bits, and
 \code{MATZOV} $\ge 133.5$\,bits on all TFHE and subring keys). Against an
 active server under IND-CPA, we prove that early end-of-sequence termination
 creates a 420-request key-recovery oracle, establishing fixed-length execution
-as a cryptographic necessity. Across 698 tie-stress rows and \LargeTokens\ live
-FP64-audited tokens, \sys never blends a tie (purity $\le \LargeWorstPurity$),
-matches plaintext BF16 fidelity (\LargeFheFpNoGlitchPct\% vs.\
-\LargeBfFpPct\%), and eliminates deterministic Chebyshev tail overflow on rare
-vocabulary outliers (token 82000, $z=-18.13$) at zero runtime cost.
+as a cryptographic necessity. Finally, we pair the decoder with a continuous
+32-layer zero-shortcut batched 128-token encrypted prefill (\SI{70.0}{s} GPU
+compute at \SI{138.2}{GiB} VRAM) and zero-decrypt homomorphic KV-cache handoff,
+completing joint $128\to 32$ non-interactive generation in \SI{106.3}{s}
+compute on one B200 with 32/32 verbatim FP32/BF16 match on wiki and code
+prompts. Across 698 tie-stress rows and \LargeTokens\ live FP64-audited tokens
+under our widened Chebyshev table, \sys records zero argmax glitches (pure FHE
+noise $\max\Delta = \LargeFhePolyMaxGap$, purity $\le \LargeWorstPurity$),
+matches plaintext BF16 teacher-forced fidelity (\LargeFheFpPct\% vs.\
+\LargeBfFpPct\%), and outperforms plaintext BF16 in free-running 128-token
+generation against FP64 (\LargeFrFhePct\% vs.\ \LargeFrBfPct\%,
+\LargeFrExactPrompts\ vs.\ \LargeFrBfExactPrompts\ verbatim prompts).
 \end{abstract}
 
 \maketitle

@@ -1,49 +1,50 @@
-% Centralized large-scale FP64 evaluation macros (verified 9,600-token run).
-% When the full 25,600-token widened-table sweep completes, update only this
-% file and recompile `nyx.tex`.
-\newcommand{\LargePrompts}{75}
-\newcommand{\LargeTokens}{9,600}
-\newcommand{\LargeTotalCompact}{10,686}
-\newcommand{\LargeSteadyMs}{948.99}
+% Centralized large-scale FP64 evaluation macros
+% Completed 25,600-token widened-table sweep (200 prompts x 128 tok, 8/8 chunks).
+\newcommand{\LargePrompts}{200}
+\newcommand{\LargeTokens}{25,600}
+\newcommand{\LargeTotalCompact}{36,382}
+\newcommand{\LargeSteadyMs}{948.53}
 \newcommand{\LargeSteadyTokS}{1.054}
-\newcommand{\LargeWorstPurity}{4.3\times 10^{-6}}
-\newcommand{\LargeWorstBitErr}{0.017}
+\newcommand{\LargeWorstPurity}{4.5\times 10^{-6}}
+\newcommand{\LargeWorstBitErr}{0.0163}
 
-% Teacher-forced disagreement vs. FP64 / BF16 / poly (95% Wilson CIs)
-\newcommand{\LargeFheFpDis}{67}
-\newcommand{\LargeFheFpPct}{0.70}
-\newcommand{\LargeFheFpCI}{[0.55, 0.89]}
-\newcommand{\LargeFheFpMaxGap}{65.16}
-\newcommand{\LargeFheFpKL}{6.4\times 10^{-4}}
+% Teacher-forced disagreement vs. FP64 / BF16 / poly (95% Wilson CIs, wide_25600)
+\newcommand{\LargeFheFpDis}{206}
+\newcommand{\LargeFheFpPct}{0.80}
+\newcommand{\LargeFheFpCI}{[0.70, 0.92]}
+\newcommand{\LargeFheFpMaxGap}{2.617}
+\newcommand{\LargeFheFpKL}{6.6\times 10^{-4}}
 
-\newcommand{\LargeFheFpNoGlitchDis}{64}
-\newcommand{\LargeFheFpNoGlitchPct}{0.67}
-\newcommand{\LargeFheFpNoGlitchCI}{[0.52, 0.85]}
-\newcommand{\LargeFheFpNoGlitchMaxGap}{0.404}
+\newcommand{\LargeBfFpDis}{178}
+\newcommand{\LargeBfFpPct}{0.70}
+\newcommand{\LargeBfFpCI}{[0.60, 0.80]}
+\newcommand{\LargeBfFpMaxGap}{0.168}
 
-\newcommand{\LargeBfFpDis}{55}
-\newcommand{\LargeBfFpPct}{0.57}
-\newcommand{\LargeBfFpCI}{[0.44, 0.74]}
-\newcommand{\LargeBfFpMaxGap}{0.159}
+\newcommand{\LargePolyFpDis}{158}
+\newcommand{\LargePolyFpPct}{0.62}
+\newcommand{\LargePolyFpCI}{[0.53, 0.72]}
+\newcommand{\LargePolyFpMaxGap}{2.315}
+\newcommand{\LargePolyFpKL}{4.6\times 10^{-4}}
 
-\newcommand{\LargePolyFpDis}{62}
-\newcommand{\LargePolyFpPct}{0.65}
-\newcommand{\LargePolyFpCI}{[0.50, 0.83]}
-\newcommand{\LargePolyFpMaxGap}{0.404}
-\newcommand{\LargePolyFpKL}{4.5\times 10^{-4}}
+\newcommand{\LargeFhePolyDis}{124}
+\newcommand{\LargeFhePolyPct}{0.48}
+\newcommand{\LargeFhePolyCI}{[0.41, 0.58]}
+\newcommand{\LargeFhePolyMaxGap}{0.144}
+\newcommand{\LargeFhePolyKL}{2.0\times 10^{-4}}
 
-\newcommand{\LargeFhePolyDis}{51}
-\newcommand{\LargeFhePolyPct}{0.53}
-\newcommand{\LargeFhePolyCI}{[0.40, 0.70]}
-\newcommand{\LargeFhePolyMaxGap}{65.21}
-\newcommand{\LargeFhePolyKL}{1.9\times 10^{-4}}
+\newcommand{\LargeFheBfDis}{252}
+\newcommand{\LargeFheBfPct}{0.98}
+\newcommand{\LargeFheBfCI}{[0.87, 1.11]}
+\newcommand{\LargeFheBfMaxGap}{2.750}
 
-\newcommand{\LargeFheBfDis}{92}
-\newcommand{\LargeFheBfPct}{0.96}
-\newcommand{\LargeFheBfCI}{[0.78, 1.17]}
-\newcommand{\LargeFheBfMaxGap}{65.25}
+% Free-running vs. FP64 (200 prompts x 128 tok = 25,600 tok)
+\newcommand{\LargeFrFhePct}{67.18}
+\newcommand{\LargeFrBfPct}{65.68}
+\newcommand{\LargeFrExactPrompts}{79/200}
+\newcommand{\LargeFrBfExactPrompts}{74/200}
+\newcommand{\LargeFrPplFhe}{1.247}
+\newcommand{\LargeFrPplRef}{1.246}
 
-\newcommand{\LargeGlitchFlips}{3}
-\newcommand{\LargeFrExactPrompts}{32/75}
-\newcommand{\LargeFrPplFhe}{1.25}
-\newcommand{\LargeFrPplRef}{1.22}
+% Prior default-table discovery sweep (9,600 tokens, 75 prompts)
+\newcommand{\DefTokens}{9,600}
+\newcommand{\DefGlitchFlips}{3}

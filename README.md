@@ -1,6 +1,6 @@
 # Nyx
 
-**The first single-GPU, zero-round homomorphic inference engine to exceed 1 token/second on frozen Llama-3.1-8B-Instruct with per-client keys and 128-bit security.**
+**The first single-GPU, zero-round homomorphic inference engine to exceed 1 token/second on frozen Llama-3.1-8B-Instruct with per-client keys, 128-bit security, and full 32-layer batched encrypted prefill.**
 
 **Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU* (Sunghyeon Jo, QED)
 
@@ -11,21 +11,23 @@
 | Metric | Measured Result |
 |---|---|
 | **Model** | Frozen, unmodified `Meta-Llama-3.1-8B-Instruct` (8.03B params, greedy, `ctx ≤ 512`) |
-| **Hardware** | Single NVIDIA B200 (`168.13 GiB` peak / `167.60 GiB` steady of `178.34 GiB` arena) |
+| **Hardware** | Single NVIDIA B200 (`168.13 GiB` peak decode / `138.20 GiB` peak 32L batched prefill) |
 | **Steady decode latency** | **`945.65 ms/tok` (`1.057 tok/s`)** compact (`676.3 ms` 32L decoder + `268.9 ms` 128K argmax) |
-| **Speedup on identical B200** | **`7.0×`** interactive (`4.92 s → 0.705 s`) · **`5.2×`** end-to-end non-interactive (`4.92 s → 0.946 s`) |
+| **32-layer batched 128-tok prefill** | **`70.0 s` GPU compute** (`1.09 s` embed + `68.41 s` 32L + `0.53 s` LM head; `1.24×` faster than `86.7 s` seq.) |
+| **Joint `128 → 32` (batched + decode)** | **`106.3 s` compute** (`109.4 s` wall; `7.08 s` zero-decrypt KV lift + `1.058 tok/s` decode; `32/32` verbatim FP32/BF16 on `wiki` & `code`) |
+| **Speedup vs. Perseus on 1× B200** | **`7.0×`** interactive (`4.92 s → 0.705 s`) · **`5.2×`** end-to-end non-interactive (`4.92 s → 0.946 s`) |
 | **Client round-trips during generation** | **`0`** (closed-loop server-side 128,256-way argmax + encrypted embedding lookup) |
 | **128K encrypted argmax** | **`268.9 ms`** (`17.1×` faster than CutMax, deterministic tie-breaking, `0` extra CKKS rotations) |
 | **Per-client evaluation keys** | **`7.70 GB`** (`7.17 GiB`, `13.97 s` CPU keygen, `5.8×` smaller than Bel-0) |
 | **Output wire size** | **`57.2 kB/tok`** (`1.75 MiB` for 32 tok, **`146.2×`** smaller than audited wire, `0.65 ms/tok` CPU decrypt) |
 | **Cryptographic security** | **`128-bit` HE-Standard** (`BDGL16 ≥ 129.3 b`, `MATZOV ≥ 133.5 b` on all TFHE & subring keys; `174.6 b` `MATZOV` on `d_num = 2` subring; fixed-length reaction-free `IND-CPA`) |
-| **Fidelity & tie safety** | **`698 / 698`** tie-stress pass (`purity ≤ 3.2×10⁻⁶`); **`0.67%`** FP64 disagreement over 9,600 tokens excl. 3 glitch flips (matching BF16's `0.57%`); **`256 / 256`** verbatim FP64 with widened Chebyshev table; **`10,686 / 10,686`** compact bit-exact |
+| **25,600-token live FP64 audit** | **`0` glitches, `0` non-finite** (`0.80%` TF dis. vs. BF16's `0.70%`; `0.48%` vs. `poly`, `max Δ = 0.144`); **beats plaintext BF16 in free-running FP64 parity (`67.18%` vs. `65.68%`, `79/200` vs. `74/200` verbatim)**; **`36,382 / 36,382`** compact LWE bit-exact |
 
 ---
 
 ## Architecture
 
-All secret keys (`s` with unified `a == b`, `s_sub`, `s_lwe`, `s_br`) are generated fresh per client from OS entropy and stay strictly inside the trusted CPU client (`nicliopt`). The untrusted GPU server (`nisrvv3`) holds only public evaluation keys (`secret_on_server = false`), ingests the encrypted prompt in one shot, runs all 32 transformer layers plus a tie-safe hybrid CKKS/TFHE 128,256-way argmax in a closed loop with zero client round-trips, and returns 17 compact binary LWE ciphertexts per generated token.
+All secret keys (`s` with unified `a == b`, `s_sub`, `s_lwe`, `s_br`) are generated fresh per client from OS entropy and stay strictly inside the trusted CPU client (`nicliopt`). The untrusted GPU server (`nisrvv3`) holds only public evaluation keys (`secret_on_server = false`), ingests the encrypted prompt in one shot, runs all 32 transformer layers (batched or sequential prefill) plus a tie-safe hybrid CKKS/TFHE 128,256-way argmax in a closed loop with zero client round-trips, and returns 17 compact binary LWE ciphertexts per generated token.
 
 ```mermaid
 flowchart LR
@@ -37,7 +39,7 @@ flowchart LR
 
     subgraph Server["Untrusted GPU Server (1x B200, public keys only)"]
         EMB["Encrypted 128K<br/>embedding lookup"]
-        DEC32["32-layer FHE decoder<br/>R_N -> R_D + 66 lifts (676 ms)"]
+        DEC32["32-layer FHE decoder<br/>R_N -> R_D + 66 lifts (676 ms)<br/>+ 32L batched prefill (70.0 s)"]
         ARG["Tie-safe 128K argmax<br/>28,643-node CUDA graph (269 ms)"]
         OUT["Compact output buffer<br/>17 s_lwe bits/tok (57.2 kB)"]
 
@@ -63,10 +65,10 @@ Profiling a direct B200 port of Perseus (`4.92 s/tok` at `ctx=512`) showed `4.36
 | Cached weights + graphs | Pre-transformed weights, seeded entry | Eliminates online weight transforms | `2,870 ms` |
 | **Subring projections (`R_N → R_D`)** | Factor batch-1 QKV/O/MLP into `D = 4,096` (`d_num = 2`) with late-conjugation BSGS + `u_0`-elimination | **`0` full-ring rots** in projections; **`25.2×`** MLP speedup (`<4%` of layer cost) | `1,363 ms` |
 | **Bootstrap collapse + 8-stage attn** | `214 → 66` lifts/tok, complex-doubled deg-62 attention, floor-64 reciprocals | **`3.2×` fewer bootstraps**, preserves BF16 fidelity | `705 ms` *(interactive)* |
-| **Hybrid 128K argmax (v1)** | CKKS `softplus²` + 10-round power squaring + TFHE `32³×4` discrete descent | **`0` client rounds**; deterministic tie-breaking (`purity ≤ 4.3×10⁻⁶`) | `1,128 ms` *(non-int.)* |
+| **Hybrid 128K argmax (v1)** | CKKS `softplus²` + 10-round power squaring + TFHE `32³×4` discrete descent | **`0` client rounds**; deterministic tie-breaking (`purity ≤ 4.5×10⁻⁶`) | `1,128 ms` *(non-int.)* |
 | **v2 + v3 lossless acceleration** | Resident lifts (`12 → 8`), direct `tv13` PBS, `k_l = 2` MLUT, `28,643`-node CUDA graph, 17-bit LWE wire | `472.1 → 268.9 ms` argmax; `146.2×` smaller wire | **`945.65 ms` (`1.057 tok/s`)** |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` tie-safety receipts, `655`-token multi-domain suite, and `9,600`-token FP64 audit plus zero-cost widened Chebyshev table (`assets/softplus_wide.txt`).
+See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` tie-safety receipts, `25,600`-token live FP64 audit (`wide_25600`), and full 32-layer batched prefill + joint `128 → 32` breakdown.
 
 ---
 
@@ -78,7 +80,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 | Sylph | Llama-3-8B | 8× RTX PRO 6000 | `20 s` | `18 s/tok`† | `1/tok` | — | closed |
 | Perseus | Llama-3-8B | 1× RTX PRO 6000 | `54.8 s` | `6.11–7.80 s/tok` | `1/tok` | per client | source avail. |
 | Bel-0 | Llama-3.1-8B | 8× B200 | `4.8 s` | `0.59 s/tok` (`1.7 tok/s`) | `0` | shared preview (`≈45 GB`) | closed |
-| **Nyx (ours)** | **Llama-3.1-8B** | **1× B200** | `86 s` | **`0.946 s/tok` (`1.057 tok/s`)** | **`0`** | **per client (`7.70 GB`)** | **source avail.** |
+| **Nyx (ours)** | **Llama-3.1-8B** | **1× B200** | **`70.0 s`** (`86 s` seq.) | **`0.946 s/tok` (`1.057 tok/s`)** | **`0`** | **per client (`7.70 GB`)** | **source avail.** |
 | CutMax | 152K argmax | 1× H100 | — | `4.61 s` (continuous) | `0` | — | open |
 | **Nyx argmax** | **128K argmax** | **1× B200** | — | **`0.269 s` (tie-safe)** | **`0`** | **`0` extra CKKS rots** | **source avail.** |
 
@@ -98,7 +100,7 @@ PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh all
 ```
 
 ### 2. Run a separated client–server demo
-Use `assets/softplus_wide.txt` for the widened finite-domain Chebyshev table (`z ∈ [-30.0, +31.6]`, `0.00 ms` overhead):
+Use `assets/softplus_wide.txt` for the widened finite-domain Chebyshev table (`z ∈ [-30.0, +31.6]`, `0.00 ms` overhead, verified zero-glitch across `25,600` live tokens):
 ```bash
 MODEL_DIR=/path/to/Llama-3.1-8B-Instruct \
 WORK_DIR=./work \
@@ -131,6 +133,7 @@ nyx/
 │   ├── server/                 #   GPU server (ni_server_opt.rs) + attention CUDA kernels (libt1hs_opt.so)
 │   ├── client/                 #   Separated CPU client daemon (ni_client_opt.rs)
 │   ├── decoder/                #   All 11 companion CUDA/C++ decoder libs + client keygen helper (keys.cpp)
+│   ├── prefill/                #   32-layer zero-shortcut batched prefill + joint 128->32 handoff engine
 │   └── patches/                #   Clean patches vs. stock Perseus d9783ed8 (perseus_t1fi, pc_tfhe_ser, pc_gpu_tfhe)
 ├── assets/
 │   ├── softplus.txt            #   Default degree-19 Chebyshev table (z in [-15.7, +26.1])
@@ -139,7 +142,7 @@ nyx/
 │   └── plans/                  #   Public decoder polynomial & rotation schedules (gm/share/gs/gi/hs/tail16/ft_joint)
 ├── eval/                       #   Benchmark launcher (run_suite.py) and FP64/FP32/BF16/poly scorers
 ├── scripts/                    #   build.sh, start_client.sh, stop_client.sh, run_demo.sh, audit_release.py
-├── BENCHMARKS.md               #   Complete live B200 measurements, ablations, and fidelity audits
+├── BENCHMARKS.md               #   Complete live B200 measurements, 25.6K audit, prefill32, and ablations
 ├── SECURITY.md                 #   128-bit Lattice Estimator audit, noise margins, and reaction-oracle proof
 ├── ATTRIBUTION.md              #   Upstream Perseus credit and diff inventory
 ├── LICENSE                     #   Apache License 2.0 (original Nyx additions)
@@ -150,8 +153,8 @@ nyx/
 
 ## Build Requirements & Roadmap
 
-- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, `keys`, and all structural schedule plans are bundled directly in this repository.
-- **Roadmap:** Integrating our 1-layer batched-prefill prototype (`878.2 ms/layer` core → `~31–33 s` projected for 128-token prefill at `114.4 GiB` peak VRAM), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
+- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, `keys`, 32-layer batched prefill sources, and all structural schedule plans are bundled directly in this repository.
+- **Roadmap:** Prefill ring-lift optimization (`70.0 s → ~42–55 s` via canonical-scale `r_d = 3` + `K = 8` transpose fusion), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
 
 ---
 

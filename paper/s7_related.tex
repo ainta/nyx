@@ -1,26 +1,20 @@
 \section{Discussion and Future Work}
 \label{sec:discussion}
 
-\para{Batched prefill and compressed prompt upload.} Production prefill runs
-sequentially at $\approx$\SI{676}{ms} per prompt token (\SI{86}{s} for 128
-tokens) with \SI{2.50}{MiB/tok} prompt upload. A standalone single-layer
-batched-prefill prototype on one B200—combining $d_{\mathrm{num}}=2$ INT8
-Tensor Core subring projections (\SI{32.7}{ms/layer}), ciphertext-ciphertext
-attention, and GQA-merged bootstrapping—measured \SI{878.2}{ms/layer} core
-(plus \SI{130.7}{ms/layer} microbenchmarked add-ons), projecting
-$31\text{--}\SI{33}{s}$ for 32 layers at \SI{114.4}{GiB} peak VRAM. Integrating
-32-layer batched prefill and LWE-packed prompt unpacking will reduce end-to-end
-128-token time-to-first-token by $2.7\times$ and prompt upload by two orders of
-magnitude.
+\para{Prefill acceleration and compressed prompt upload.} Our 32-layer batched
+128-token prefill (\S\ref{sec:prefill32}) runs in \SI{70.0}{s} GPU compute,
+with ring-embedding lifts accounting for 50.8\% (\SI{34.8}{s}). Canonical-scale
+$r_d=3$ lifts, $K=8$ transpose fusion, and layer-31 last-token MLP pruning
+target $\approx 42\text{--}\SI{55}{s}$ on a single B200, while LWE-packed
+prompt unpacking will compress prompt upload from \SI{2.50}{MiB/tok} by two
+orders of magnitude.
 
 \para{Model generality, sampling, and multi-tenancy.} Supporting additional
 decoder architectures requires offline range calibration and weight-table
 export using the same subring-factorization pipeline; stochastic sampling
 extends naturally via encrypted randomness~\cite{cutmax25,hyperion26}; and
-hot-swapping \SI{7.70}{GB} client key sets on-device will remove the current
-\SI{66.9}{s} engine reload across tenants. Finally, a 25,600-token live B200
-sweep under the widened Chebyshev table is underway to extend our FP64 audit
-beyond \LargeTokens\ tokens.
+on-device key hot-swapping will eliminate the \SI{66.9}{s} engine reload across
+tenants' \SI{7.70}{GB} key sets.
 
 \section{Related Work}
 \label{sec:related}

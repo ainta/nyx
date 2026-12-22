@@ -36,6 +36,9 @@ Perseus provides the base 32-bit GPU CKKS runtime, in-kernel ChaCha12 key-switch
 2. **`src/server/{hs_opt.cu, gs_lift.cu, gs_write.cu}` (`libt1hs_opt.so`):** Runtime `T1_GS=0/1` attention table generation and portable `NI_TABLES_DIR` lookup.
 3. **`src/client/ni_client_opt.rs` (`nicliopt`):** Isolated CPU client with fresh OS-random keygen (`a == b`, `s_sub`, `s_lwe`, `s_br`), anonymous `memfd` public key export (`7.70 GB`), one-shot prompt upload, and `0.65 ms/tok` compact LWE decryption.
 
+### D. 32-Layer Zero-Shortcut Batched Prefill & Joint `128 → 32` Engine (`src/prefill/`)
+- **`prefill_layer_clean.rs`, `prefill_cf_bridge_v2.cu`, `bench_embed_128.cu`, `ni_server_m3.rs`, `ni_client_m3.rs`:** Continuous 32-layer zero-shortcut batched 128-token encrypted prefill (`70.03 s` GPU compute on 1× B200, `Orbits(4096, 1, 1)` `d_num = 2` INT8 Tensor Core bridges, `138.2 GiB` peak VRAM) with zero-decrypt homomorphic KV-cache handoff (`7.08 s`) directly into `nisrvv3` (`106.3 s` joint `128 → 32` compute, `1.058 tok/s` decode).
+
 ---
 
 ## 3. External Models, Tools & References

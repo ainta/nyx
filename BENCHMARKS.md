@@ -12,7 +12,7 @@ All three versions run with `0` client round-trips during generation and `secret
 |---|---|---:|---:|---:|---:|---:|---:|
 | **`v1`** | 7-stage attn (`T1_GS=1`), 12 argmax lifts, audit wire (`mode 1`) | `472.1 ms` | `1,128.1 ms` (`0.886 tok/s`) | `256.01 MiB` (`160.01 MiB` sel-only) | `165.57 GiB` | `111/111` (`100%`) | `0` |
 | **`v2`** | **8-stage attn (`T1_GS=0`)**, resident lifts (`12→8`), direct `tv13`, compact wire (`mode 2`) | `297.4–299.9 ms` | `975.2 ms` (`1.025 tok/s`) compact | **`1.75 MiB`** (`57,188 B/tok`, **`146.2×` smaller**) | `167.14 GiB` | `619/623` (`99.36%`) | `0` |
-| **`v3`** (`nisrvv3`) | **8-stage (`T1_GS=0`)** + **`k_l = 2` MLUT** + **`28,643`-node CUDA graph** + compact wire | **`268.9 ms`** (`1.76×` vs `v1`) | **`945.65 ms` (`1.057 tok/s`)** compact / **`947.0–948.9 ms`** audit | **`1.75 MiB`** (`57,188 B/tok`) | `168.13 GiB` (`167.60` steady) | **`96/96` (`100%`)** | `0` |
+| **`v3`** (`nisrvv3`) | **8-stage (`T1_GS=0`)** + **`k_l = 2` MLUT** + **`28,643`-node CUDA graph** + compact wire | **`268.9 ms`** (`1.76×` vs `v1`) | **`945.65 ms` (`1.057 tok/s`)** compact / **`948.53 ms`** 25.6K audit | **`1.75 MiB`** (`57,188 B/tok`) | `168.13 GiB` (`167.60` steady) | **`25,476/25,600` (`99.52%`)** | `0` |
 
 ### Detailed `v3` Live B200 Receipts (`nie2ev3`, Single Server Session)
 
@@ -54,7 +54,7 @@ Executed live on 1× B200 (`pc-check argmax --server-mode`):
 
 ## 4. Multi-Domain & Full-Context Suite (`655` Tokens, `ctx ≤ 512`)
 
-623 audited tokens (`ni32diverse12` across 12 domains: chat, Python, Rust, arithmetic, WikiText, Korean, French, JSON, multi-turn + `128→128` + `401→111` at `ctx=512`) + 32 compact-only tokens (`nic32longP128`):
+623 audited tokens (`ni32diverse12` across 12 domains + `128→128` + `401→111` at `ctx=512`) + 32 compact-only tokens (`nic32longP128`):
 
 | Reference | Top-1 Match | Disagreement [95% Wilson CI] | Mean KL (Median) | `max Δ` | Notes |
 |---|---:|---:|---:|---:|---|
@@ -62,35 +62,66 @@ Executed live on 1× B200 (`pc-check argmax --server-mode`):
 | **Plaintext BF16** | `615 / 623` (`98.72%`) | `1.28%` `[0.65, 2.51]` | `1.58e-3` (`1.9e-4`) | `0.2500` | 4 of 8 flips are exact `0.0` BF16 ties |
 | **Exact `poly`** | `619 / 623` (`99.36%`) | `0.64%` `[0.25, 1.64]` | `2.4e-4` (`3.0e-5`) | `0.0382` | Pure CKKS+TFHE cryptographic noise floor |
 
-- `11/12` short prompts matched FP32 verbatim (`32/32`); `401 → 111` (`ctx=512`) matched `97/111` free-running (`ppl 1.224` vs `1.223`); `655/655` compact LWE bit-exact (`worst_bit_err = 0.01405`); `0` non-finite.
+---
+
+## 5. Complete 25,600-Token Live FP64 Audit (`wide_25600`, `softplus_wide.txt`)
+
+Executed live on 1× B200 (`nisrvv3`, **8 / 8 chunks = 200 prompts × 128 tokens = 25,600 autonomous tokens** across 7 categories over `31,058 s`, **`0` non-finite, `0` exclusions, `0` argmax glitches**, steady **`948.53 ms/tok` (`1.054 tok/s`)** across `25,584` steady steps, **`25,600 / 25,600` (`100%`) compact LWE bit-exact**, `worst_purity = 4.468×10⁻⁶`, `worst_bit_err = 0.01633`):
+
+### 5.1 Teacher-Forced Fidelity (25,600 Tokens)
+
+| Reference | Disagreements | Rate [95% Wilson CI] | Mean KL | `max Δ` | Gap Histogram (`<0.015` / `0.015–0.05` / `0.05–0.15` / `0.15–0.5` / `≥0.5`) |
+|---|---:|---:|---:|---:|---|
+| **FHE vs FP64** | `206 / 25,600` | **`0.80%`** `[0.70, 0.92]` | `6.64e-4` | `2.617` | `44 / 54 / 86 / 19 / 3` |
+| **FHE vs BF16** | `252 / 25,600` | `0.98%` `[0.87, 1.11]` | `8.64e-4` | `2.750` | `148 / 0 / 79 / 21 / 4` |
+| **FHE vs Exact `poly`** | **`124 / 25,600`** | **`0.48%`** `[0.41, 0.58]` | **`1.97e-4`** | **`0.144`** | **`32 / 63 / 29 / 0 / 0`** *(zero glitches)* |
+| *Control: `poly` vs FP64* | `158 / 25,600` | `0.62%` `[0.53, 0.72]` | `4.64e-4` | `2.315` | `49 / 52 / 46 / 9 / 2` |
+| *Control: BF16 vs FP64* | `178 / 25,600` | `0.70%` `[0.60, 0.80]` | `2.22e-4` | `0.168` | `41 / 64 / 71 / 2 / 0` |
+
+### 5.2 Free-Running 128-Token Generation vs. FP64 (200 Prompts × 128 Tokens)
+
+| System vs FP64 | Exact Token Match | Full 128-Token Verbatim Prompts | Perplexity (vs FP64 `1.2461`) |
+|---|---:|---:|---:|
+| **Nyx FHE (`nisrvv3` + `softplus_wide.txt`)** | **`17,198 / 25,600` (`67.18%`)** | **`79 / 200` (`39.5%`)** | **`1.2474`** (`+0.0013`) |
+| Plaintext BF16 | `16,815 / 25,600` (`65.68%`) | `74 / 200` (`37.0%`) | `1.2452` |
+
+### 5.3 Finite-Domain Discovery & Zero-Cost Fix (`assets/softplus_wide.txt`)
+An initial `9,600`-token sweep under the default Chebyshev table (`z ∈ [-15.7, +26.1]`) surfaced 3 large argmax flips (`Δ` up to `65.16`) on a SQL prompt where Llama-3.1's glitch token `82000` (`".scalablytyped"`) hit `z_min = -18.13`, past the default table's `-17.1σ` left cliff. Refitting the startup table (`assets/softplus_wide.txt`: `0.80 · softplus(14t)/14` on `t ∈ [-1.50, +1.30]`, safe coverage `z ∈ [-30.0, +31.6]`, cliff `-31.7σ`) eliminated every glitch at **0.00 ms latency and 0 B VRAM overhead** — verified on `698/698` tie-stress rows, `256/256` verbatim FP64 tokens at `945.58 ms/tok` (`1.058 tok/s`), `10/10` pre-flight bounds across `26,240` FP32 tokens, and the complete **`25,600`-token live sweep** above (including Chunk 4 at `z_min = -19.51`, which achieved `15/25` verbatim 128-token prompts vs BF16's `7/25`).
 
 ---
 
-## 5. Large-Scale FP64 Audit (`9,600` Tokens) & Finite-Domain Glitch Fix
+## 6. Continuous 32-Layer Zero-Shortcut Batched 128-Token Prefill & Joint `128 → 32` (`src/prefill/`)
 
-Executed live on 1× B200 (`nisrvv3`, 75 prompts × 128 tokens = `9,600` autonomous tokens across 7 categories over `11,651 s`, `0` non-finite, `948.99 ms/tok` steady, `9,600/9,600` compact bit-exact, `worst_purity = 4.30×10⁻⁶`, `worst_bit_err = 0.01712`):
+Executed live on 1× NVIDIA B200 under one shared client `SecretKey` (`secret_on_server = false`, zero plaintext stand-ins, zero mid-layer or handoff decrypts, `0` client rounds during generation):
 
-| Reference | Disagreements | Rate [95% Wilson CI] | Mean KL | `max Δ` |
-|---|---:|---:|---:|---:|
-| **FP64 (all)** | `67 / 9,600` | `0.70%` `[0.55, 0.89]` | `6.4e-4` | `65.16` |
-| **FP64 (excl. 3 glitch flips)** | **`64 / 9,600`** | **`0.67%`** `[0.52, 0.85]` | `6.4e-4` | **`0.404`** |
-| **BF16** | `92 / 9,600` | `0.96%` `[0.78, 1.17]` | `8.5e-4` | `65.25` |
-| **Exact `poly`** | `51 / 9,600` | `0.53%` `[0.40, 0.70]` | `1.9e-4` | `65.21` |
-| *Control: `poly` vs FP64* | `62 / 9,600` | `0.65%` `[0.50, 0.83]` | `4.5e-4` | `0.404` |
-| *Control: BF16 vs FP64* | `55 / 9,600` | `0.57%` `[0.44, 0.74]` | `2.1e-4` | `0.159` |
+### 6.1 32-Layer Batched 128-Token Prefill Breakdown (Mean Across `wiki`, `chat`, `code`)
 
-### Root Cause & Zero-Cost Fix (`assets/softplus_wide.txt`)
-All 3 large mismatches (`Δ ≥ 0.5`) occurred on a single SQL prompt (`code_11`): despite pristine FHE server logits (`KL = 2.2×10⁻⁶` vs FP64), Llama-3.1's undertrained glitch token `82000` (`".scalablytyped"`) plunged to standardized logit `z_min = -18.13`, past the default Chebyshev interval's left cliff (`-17.1σ`), causing `P(-18.13)² = 0.564 > 0.30` (exceeding the true top-1 score).
+| Stage (Summed Over All 32 Layers) | Latency (s) | Share of 32L |
+|---|---:|---:|
+| `RMSNorm 1 + 2` (64 batched norms) | `1.904 s` | `2.8%` |
+| `CF Linear Bridges` (`Orbits(4096,1,1)`, `d_num = 2`, INT8 Tensor Core) | `7.372 s` | `10.8%` |
+| `Ring-Embedding Lifts` (`K = 16`, `cb = 4`) | `34.778 s` | `50.8%` |
+| `RoPE + Extract + CCMM QK^T` | `7.829 s` | `11.4%` |
+| `Causal Softmax` (`deg-7 exp` + squaring + Newton inv) | `3.242 s` | `4.7%` |
+| `CCMM PV + Recombine` | `5.798 s` | `8.5%` |
+| `SwiGLU` (BOS-isolated encrypted MLP) | `2.620 s` | `3.8%` |
+| `GV KV-Cache Export` (`1,536` encrypted pages) | `4.868 s` | `7.1%` |
+| **Subtotal: 32 Transformer Layers** | **`68.410 s`** | **`100.0%`** |
+| `+ Final RMSNorm` (`0.018 s`) + `128K LM Head` (`0.508 s`) + `128-tok Embed` (`1.089 s`) | **`70.025 s` GPU compute** (`138.2 GiB` peak VRAM) | `1.24×` vs `86.7 s` seq. |
 
-Refitting the startup polynomial table to `0.80 · softplus(14t)/14` on `t ∈ [-1.50, +1.30]` (`assets/softplus_wide.txt`, **0 binary edits, 0.00 ms latency change, 0 B VRAM change**) widens safe coverage to **`z ∈ [-30.0, +31.6]`** (cliff `-31.7σ`) and cuts `P(-18.13)²` to `7.4×10⁻⁸`. Live B200 verification with `NI_SOFTPLUS=assets/softplus_wide.txt`:
-- **Tie-safety + replay:** **`698 / 698` (`100%`) PASS** (all 3 failing rows select the exact true token at `0.0000` gap, `purity ≤ 1.52×10⁻⁶`).
-- **Live failing prompts (`code_11` + `code_03`, `2 × 128 = 256` tok):** **`256 / 256` (`100%`)** teacher-forced AND free-running verbatim FP64 match (`KL = 0.000424`, `PPL 1.1193` vs `1.1193`, `948.97 ms/tok`; plaintext BF16 scored `184/256 = 71.88%` free-running).
-- **Live compact throughput (`nic32longP128`):** **`945.58 ms/tok` (`1.058 tok/s`)**, `32/32` compact bit-exact (`worst_bit_err = 0.01179`).
-- **26,240-token FP32 pre-flight (`25,600` diverse + `640` adversarial SQL):** **`10 / 10` circuit bounds PASS** (`z ∈ [-19.51, +24.88]`, adversarial `-23.40`, `|x| ≤ 47.55 < 64.0`, `S_{2,r0} ≤ 1.194 < 4.0`, `S_{2,r5..9} ≤ 0.810 < 1.15`).
+### 6.2 Joint `128-in (Batched Prefill) + 32-out (Non-Interactive Decode)` Live B200 Receipts
+
+| Prompt (`128 → 32`) | Tok #129 KL (FP32 / BF16) | Exact Prefix vs FP32 / BF16 | Compute Total (Embed + 32L + KV-Lift + 32-Out) | Wall (excl. / incl. disk) | Decode ms/tok (`tok/s`) | Compact Wire (`worst_bit_err` / decrypt) |
+|---|---:|---|---:|---:|---:|---|
+| **`wiki`** | `7.17e-5` / `7.50e-5` | **`32 / 32` (100%)** / **`32 / 32`** | `106.29 s` | `109.38 s` / `110.94 s` | `945.18` (`1.058`) | `1.75 MiB` (`0.0114` / `7.58 ms`) |
+| **`code`** | `1.45e-6` / `1.16e-6` | **`32 / 32` (100%)** / **`32 / 32`** | `106.25 s` | `109.42 s` / `111.03 s` | `944.98` (`1.058`) | `1.75 MiB` (`0.0114` / `7.57 ms`) |
+| **`chat`** | `8.33e-3` / `7.85e-3` | `7 / 18` / `7 / 15` *(fluent paraphrase to `<\|eot_id\|>`)* | `106.28 s` | `109.40 s` / `111.01 s` | `945.13` (`1.058`) | `1.75 MiB` (`0.0127` / `7.63 ms`) |
+
+- **Homomorphic KV handoff:** `7.08 s` mean (`504` homomorphic K-page lifts + `1,000` zero-lift V-page conversions; `0` decrypts); initial `argmax0 = 267.8 ms`; `0 / 1,632` compact LWE bit errors across all 96 generated tokens.
 
 ---
 
-## 6. Step-by-Step Ablation: Upstream Perseus → `nisrvv3`
+## 7. Step-by-Step Ablation: Upstream Perseus → `nisrvv3`
 
 | Stage | Context | Client Rounds | Wall ms/tok (`tok/s`) | Peak VRAM | Eval Keys | Per-Tok Wire (Up / Down) | Key Change |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -107,6 +138,5 @@ Refitting the startup polynomial table to `0.80 · softplus(14t)/14` on `t ∈ [
 | 7-stage decoder *(fidelity trade-off)* | `ctx 2–512` | `1/tok` | `666.1` (`1.501`) | `158.76 GiB` | `7.43 GB` | `2.62 MB / 3.15 MB` | `T1_GS=1` (`3×` higher KL; not used in production) |
 | **Nyx `v1`** | `128 → 32` | **`0`** | `1,128.1` (`0.886`) | `165.57 GiB` | `7.70 GB` | `2.50 MiB / 8.00 MiB` | First 0-round E2E (`472.1 ms` argmax, `T1_GS=1`) |
 | **Nyx `v2`** | `128 → 32` / `655t` | **`0`** | `975.2` (`1.025`) | `167.14 GiB` | `7.70 GB` | `2.50 MiB /` **`57.2 kB`** | `T1_GS=0` + resident argmax lifts + `tv13` + 17-bit LWE |
-| **Nyx `v3` (`nisrvv3`)** | **`128 → 32`** | **`0`** | **`945.65` (`1.057`)** | **`168.13 GiB`** | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **`k_l = 2` MLUT + `28,643`-node CUDA graph (`268.9 ms`)** |
-
-*(Unintegrated single-layer batched-prefill prototype on 1× B200: `878.2 ms/layer` measured core + `130.7 ms/layer` microbench add-on, projecting `~31–33 s` for 32 layers at `114.4 GiB` peak VRAM.)*
+| **Nyx `v3` (`nisrvv3`)** | **`128 → 32` / `25.6K`** | **`0`** | **`945.65` (`1.057`)** | **`168.13 GiB`** | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **`k_l = 2` MLUT + `28,643`-node CUDA graph (`268.9 ms`)** |
+| **Nyx Joint (`prefill32` + `v3`)** | **`128 → 32` batched** | **`0`** | **`945.1` (`1.058`)** (`70.0 s` prefill) | `138.2` / `167.9 GiB` | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **32L zero-shortcut batched prefill + zero-decrypt KV handoff** |
