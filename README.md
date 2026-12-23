@@ -11,17 +11,17 @@
 | Metric | Measured Result |
 |---|---|
 | **Model** | Frozen, unmodified `Meta-Llama-3.1-8B-Instruct` (8.03B params, greedy, `ctx ≤ 512`) |
-| **Hardware** | Single NVIDIA B200 (`168.13 GiB` peak decode / `138.20 GiB` peak 32L batched prefill) |
+| **Hardware** | Single NVIDIA B200 (`168.13 GiB` peak decode / `143.65 GiB` peak 32L batched prefill) |
 | **Steady decode latency** | **`945.65 ms/tok` (`1.057 tok/s`)** compact (`676.3 ms` 32L decoder + `268.9 ms` 128K argmax) |
-| **32-layer batched 128-tok prefill** | **`70.0 s` GPU compute** (`1.09 s` embed + `68.41 s` 32L + `0.53 s` LM head; `1.24×` faster than `86.7 s` seq.) |
-| **Joint `128 → 32` (batched + decode)** | **`106.3 s` compute** (`109.4 s` wall; `7.08 s` zero-decrypt KV lift + `1.058 tok/s` decode; `32/32` verbatim FP32/BF16 on `wiki` & `code`) |
+| **32-layer batched 128-tok prefill** | **`46.86 s` E2E** (`45.78 s` 32L+LM compute + `1.09 s` embed; **`1.85×`** faster than `86.7 s` seq.; faster than Perseus's `54.8 s`) |
+| **Single-process joint `128 → 32`** | **`80.64 s` total** (`7.07 ms` D2D VRAM handoff, `0` disk I/O; **`79 / 79` (100%) verbatim BF16 parity** & `74 / 82` FP32 across `wiki`, `code`, `chat`) |
 | **Speedup vs. Perseus on 1× B200** | **`7.0×`** interactive (`4.92 s → 0.705 s`) · **`5.2×`** end-to-end non-interactive (`4.92 s → 0.946 s`) |
 | **Client round-trips during generation** | **`0`** (closed-loop server-side 128,256-way argmax + encrypted embedding lookup) |
 | **128K encrypted argmax** | **`268.9 ms`** (`17.1×` faster than CutMax, deterministic tie-breaking, `0` extra CKKS rotations) |
 | **Per-client evaluation keys** | **`7.70 GB`** (`7.17 GiB`, `13.97 s` CPU keygen, `5.8×` smaller than Bel-0) |
 | **Output wire size** | **`57.2 kB/tok`** (`1.75 MiB` for 32 tok, **`146.2×`** smaller than audited wire, `0.65 ms/tok` CPU decrypt) |
 | **Cryptographic security** | **`128-bit` HE-Standard** (`BDGL16 ≥ 129.3 b`, `MATZOV ≥ 133.5 b` on all TFHE & subring keys; `174.6 b` `MATZOV` on `d_num = 2` subring; fixed-length reaction-free `IND-CPA`) |
-| **25,600-token live FP64 audit** | **`0` glitches, `0` non-finite** (`0.80%` TF dis. vs. BF16's `0.70%`; `0.48%` vs. `poly`, `max Δ = 0.144`); **beats plaintext BF16 in free-running FP64 parity (`67.18%` vs. `65.68%`, `79/200` vs. `74/200` verbatim)**; **`36,382 / 36,382`** compact LWE bit-exact |
+| **25,600-token live FP64 audit** | **`0` glitches, `0` non-finite** (`0.80%` TF dis. vs. BF16's `0.70%`; `0.48%` vs. `poly`, `max Δ = 0.144`); **beats plaintext BF16 in free-running FP64 parity (`67.18%` vs. `65.68%`, `79/200` vs. `74/200` verbatim)**; **`36,478 / 36,478`** compact LWE bit-exact |
 
 ---
 
@@ -39,7 +39,7 @@ flowchart LR
 
     subgraph Server["Untrusted GPU Server (1x B200, public keys only)"]
         EMB["Encrypted 128K<br/>embedding lookup"]
-        DEC32["32-layer FHE decoder<br/>R_N -> R_D + 66 lifts (676 ms)<br/>+ 32L batched prefill (70.0 s)"]
+        DEC32["32-layer FHE decoder<br/>R_N -> R_D + 66 lifts (676 ms)<br/>+ 32L batched prefill (46.9 s)"]
         ARG["Tie-safe 128K argmax<br/>28,643-node CUDA graph (269 ms)"]
         OUT["Compact output buffer<br/>17 s_lwe bits/tok (57.2 kB)"]
 
@@ -80,7 +80,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 | Sylph | Llama-3-8B | 8× RTX PRO 6000 | `20 s` | `18 s/tok`† | `1/tok` | — | closed |
 | Perseus | Llama-3-8B | 1× RTX PRO 6000 | `54.8 s` | `6.11–7.80 s/tok` | `1/tok` | per client | source avail. |
 | Bel-0 | Llama-3.1-8B | 8× B200 | `4.8 s` | `0.59 s/tok` (`1.7 tok/s`) | `0` | shared preview (`≈45 GB`) | closed |
-| **Nyx (ours)** | **Llama-3.1-8B** | **1× B200** | **`70.0 s`** (`86 s` seq.) | **`0.946 s/tok` (`1.057 tok/s`)** | **`0`** | **per client (`7.70 GB`)** | **source avail.** |
+| **Nyx (ours)** | **Llama-3.1-8B** | **1× B200** | **`46.9 s`** (`86 s` seq.) | **`0.946 s/tok` (`1.057 tok/s`)** | **`0`** | **per client (`7.70 GB`)** | **source avail.** |
 | CutMax | 152K argmax | 1× H100 | — | `4.61 s` (continuous) | `0` | — | open |
 | **Nyx argmax** | **128K argmax** | **1× B200** | — | **`0.269 s` (tie-safe)** | **`0`** | **`0` extra CKKS rots** | **source avail.** |
 
@@ -154,7 +154,7 @@ nyx/
 ## Build Requirements & Roadmap
 
 - **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, `keys`, 32-layer batched prefill sources, and all structural schedule plans are bundled directly in this repository.
-- **Roadmap:** Prefill ring-lift optimization (`70.0 s → ~42–55 s` via canonical-scale `r_d = 3` + `K = 8` transpose fusion), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
+- **Roadmap:** Further `Lift_GU` compression (smaller MLP evaluation ring), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
 
 ---
 

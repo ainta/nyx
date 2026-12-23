@@ -3,13 +3,14 @@
 //!
 //! Server (`Eng` + `WorkBufs`) holds ONLY public keys (NO `SecretKey`, NO `DevSecret`, NO `Decryptor`).
 //! Decryption happens strictly client-side at the very end for verification!
+use pc_core::bts_setup::{coeff_decoding_one_level, cts_stc_factors, ksi_pows, rot_group, rotate_left, FftStage, C64};
 use pc_core::ccmm_keys::{CcmmKeys, KY, NB, NBIG, SW};
 use pc_core::encode::{Complex, Encoder, Payload};
 use pc_core::keys::SecretKey;
 use pc_core::modmul::Barrett64;
 use pc_core::params::{Chain, ChainSpec};
 use pc_cuda::{Compute, DBuf, Device};
-use pc_gpu::bts::cts::LtGeom;
+use pc_gpu::bts::cts::{diag_coeffs, fold_periodic_giants, stage_width, LtEnd, LtGeom, LtPts, LtStage, PtSource};
 use pc_gpu::bts::stc_first::{StcFirstPlan, StcFirstRoute, StcFirstSetup};
 use pc_gpu::bts::stc_high::{StcHighSetup, StcHighShape};
 use pc_gpu::bts::staged::{BtsCall, CallOpts, Phase, StagedRef};
@@ -101,6 +102,14 @@ extern "C" {
         d_hi_out: *mut *mut i8,
     ) -> i32;
     fn cf_v2_free_block(d_lo: *mut i16, d_hi: *mut i8);
+    fn cf_v2_alloc_pinned_block(
+        h_lo: *const i16,
+        h_hi: *const i8,
+        is_i16: i32,
+        p_lo_out: *mut *mut i16,
+        p_hi_out: *mut *mut i8,
+    ) -> i32;
+    fn cf_v2_free_pinned_block(p_lo: *mut i16, p_hi: *mut i8);
     fn cf_v2_save_compact_ct(
         d_base: *const u32,
         part_stride: u64,
@@ -113,6 +122,25 @@ extern "C" {
         part_stride: u64,
         n_limbs: i32,
         h_src: *const u32,
+        stream_ptr: *mut c_void,
+    ) -> i32;
+    #[allow(dead_code)]
+    fn cf_v2_scale_ntt_3limbs_gpu(
+        d_base: *mut u32,
+        part_stride: u64,
+        q0: u32,
+        q1: u32,
+        q2: u32,
+        k_int: u64,
+        stream_ptr: *mut c_void,
+    ) -> i32;
+    #[allow(dead_code)]
+    fn cf_v2_copy_compact_d2d(
+        d_src: *const u32,
+        src_part_stride: u64,
+        d_dst: *mut u32,
+        dst_part_stride: u64,
+        n_limbs: i32,
         stream_ptr: *mut c_void,
     ) -> i32;
 }
@@ -222,6 +250,8 @@ fn extra_prefill_steps() -> BTreeSet<i64> {
     add(16256); add(18240); add(3584); add(11520);
     for k in 1..4 { add(1984 * k); add(7936 * k); }
     for k in 1..8 { add(-1024 * k); add(-64 * k); }
+    // StC_2048 fused D_10 + Orbits_unpack shifts (acc_load = -1022 -> [-1022, +2, -2046])
+    add(-1022); add(2); add(-2046);
     s
 }
 
@@ -292,12 +322,19 @@ struct OrbitsBlock {
     d_hi: *mut i8,
     is_i16: bool,
     bits: u32,
+    on_gpu: bool,
 }
 
 impl Drop for OrbitsBlock {
     fn drop(&mut self) {
         if !self.d_lo.is_null() || !self.d_hi.is_null() {
-            unsafe { cf_v2_free_block(self.d_lo, self.d_hi); }
+            unsafe {
+                if self.on_gpu {
+                    cf_v2_free_block(self.d_lo, self.d_hi);
+                } else {
+                    cf_v2_free_pinned_block(self.d_lo, self.d_hi);
+                }
+            }
             self.d_lo = std::ptr::null_mut();
             self.d_hi = std::ptr::null_mut();
         }
@@ -320,25 +357,35 @@ impl OrbitsBlock {
         }
     }
 
-    fn from_host(lo: Vec<i16>, hi: Vec<i8>, is_i16: bool, bits: u32) -> Self {
+    fn from_host(lo: Vec<i16>, hi: Vec<i8>, is_i16: bool, bits: u32, on_gpu: bool) -> Self {
         let mut d_lo: *mut i16 = std::ptr::null_mut();
         let mut d_hi: *mut i8 = std::ptr::null_mut();
         let rc = unsafe {
-            cf_v2_upload_block(
-                lo.as_ptr(),
-                if is_i16 { std::ptr::null() } else { hi.as_ptr() },
-                i32::from(is_i16),
-                &mut d_lo,
-                &mut d_hi,
-            )
+            if on_gpu {
+                cf_v2_upload_block(
+                    lo.as_ptr(),
+                    if is_i16 { std::ptr::null() } else { hi.as_ptr() },
+                    i32::from(is_i16),
+                    &mut d_lo,
+                    &mut d_hi,
+                )
+            } else {
+                cf_v2_alloc_pinned_block(
+                    lo.as_ptr(),
+                    if is_i16 { std::ptr::null() } else { hi.as_ptr() },
+                    i32::from(is_i16),
+                    &mut d_lo,
+                    &mut d_hi,
+                )
+            }
         };
-        assert_eq!(rc, 0, "cf_v2_upload_block failed");
-        Self { d_lo, d_hi, is_i16, bits }
+        assert_eq!(rc, 0, "cf_v2 block alloc/upload failed (on_gpu={on_gpu})");
+        Self { d_lo, d_hi, is_i16, bits, on_gpu }
     }
 
-    fn load(prefix: &Path, meta: &Value) -> Res<Self> {
+    fn load(prefix: &Path, meta: &Value, on_gpu: bool) -> Res<Self> {
         let (lo, hi, is_i16, bits) = Self::read_host(prefix, meta)?;
-        Ok(Self::from_host(lo, hi, is_i16, bits))
+        Ok(Self::from_host(lo, hi, is_i16, bits, on_gpu))
     }
 }
 
@@ -369,17 +416,17 @@ impl LayerOrbitsHost {
         Ok(Self { layer, alpha_v, ln1_w: load_f32(&ldir.join("ln1_w.f32"))?, ln2_w: load_f32(&ldir.join("ln2_w.f32"))?, q, kv, o, gu, d })
     }
 
-    fn upload(self) -> LayerOrbits {
+    fn upload(self, on_gpu: bool) -> LayerOrbits {
         LayerOrbits {
             layer: self.layer,
             alpha_v: self.alpha_v,
             ln1_w: self.ln1_w,
             ln2_w: self.ln2_w,
-            q: OrbitsBlock::from_host(self.q.0, self.q.1, self.q.2, self.q.3),
-            kv: OrbitsBlock::from_host(self.kv.0, self.kv.1, self.kv.2, self.kv.3),
-            o: OrbitsBlock::from_host(self.o.0, self.o.1, self.o.2, self.o.3),
-            gu: self.gu.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3)).collect(),
-            d: self.d.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3)).collect(),
+            q: OrbitsBlock::from_host(self.q.0, self.q.1, self.q.2, self.q.3, on_gpu),
+            kv: OrbitsBlock::from_host(self.kv.0, self.kv.1, self.kv.2, self.kv.3, on_gpu),
+            o: OrbitsBlock::from_host(self.o.0, self.o.1, self.o.2, self.o.3, on_gpu),
+            gu: self.gu.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3, on_gpu)).collect(),
+            d: self.d.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3, on_gpu)).collect(),
         }
     }
 }
@@ -397,17 +444,17 @@ struct LayerOrbits {
 }
 
 impl LayerOrbits {
-    fn load(orbits_dir: &Path, layer: usize, manifest: &Value) -> Res<Self> {
+    fn load(orbits_dir: &Path, layer: usize, manifest: &Value, on_gpu: bool) -> Res<Self> {
         let ldir = orbits_dir.join(format!("L{layer:02}"));
         let lm = &manifest["layers"][&layer.to_string()];
-        let q = OrbitsBlock::load(&ldir.join("q"), &lm["q"])?;
-        let kv = OrbitsBlock::load(&ldir.join("kv"), &lm["kv"])?;
+        let q = OrbitsBlock::load(&ldir.join("q"), &lm["q"], on_gpu)?;
+        let kv = OrbitsBlock::load(&ldir.join("kv"), &lm["kv"], on_gpu)?;
         let alpha_v = lm["kv"].get("alpha_v").and_then(|v| v.as_f64()).unwrap_or(1.0);
-        let o = OrbitsBlock::load(&ldir.join("o"), &lm["o"])?;
+        let o = OrbitsBlock::load(&ldir.join("o"), &lm["o"], on_gpu)?;
         let mut gu = Vec::with_capacity(7);
-        for b in 0..7 { gu.push(OrbitsBlock::load(&ldir.join(format!("gu_{b}")), &lm["gu"][b])?); }
+        for b in 0..7 { gu.push(OrbitsBlock::load(&ldir.join(format!("gu_{b}")), &lm["gu"][b], on_gpu)?); }
         let mut d = Vec::with_capacity(4);
-        for m in 0..4 { d.push(OrbitsBlock::load(&ldir.join(format!("d_{m}")), &lm["d"][m])?); }
+        for m in 0..4 { d.push(OrbitsBlock::load(&ldir.join(format!("d_{m}")), &lm["d"][m], on_gpu)?); }
         Ok(Self { layer, alpha_v, ln1_w: load_f32(&ldir.join("ln1_w.f32"))?, ln2_w: load_f32(&ldir.join("ln2_w.f32"))?, q, kv, o, gu, d })
     }
 }
@@ -567,6 +614,13 @@ struct PublicTables {
     zeta_cr: Vec<Complex>,      // [SLOTS]
     unpack_alpha: Vec<Complex>, // [H_SUB]
     unpack_beta: Vec<Complex>,  // [H_SUB]
+    d10_c0: Vec<Complex>,       // [H_SUB] coeff_decoding_one_level l=10 (m=2048)
+    d10_c1: Vec<Complex>,       // [H_SUB]
+    d10_c2: Vec<Complex>,       // [H_SUB]
+    cos_perm_nat: [usize; 16],  // brev(src, 4): nat -> nat under StC_2048
+    cos_perm_qkv: [usize; 16],  // brev(r_init_of_r[src], 4): nat -> R_init under StC_2048
+    cos_perm_o: [usize; 16],    // brev(r_of_r_init[src], 4): R_init -> nat under StC_2048
+    cos_perm_id: [usize; 16],   // identity (for legacy skip_mask=0)
     wt: Vec<Complex>,           // [BATCH]
     cos_128: Vec<f32>,
     sin_128: Vec<f32>,
@@ -660,8 +714,223 @@ impl PublicTables {
                 }
             }
         }
-        Self { zeta_cr, unpack_alpha, unpack_beta, wt, cos_128, sin_128, s1_src, s2_src, s3_src, s1_inv, s2_inv, s3_inv, r_init_of_r, r_of_r_init, perm_q, ft_vgain }
+        let mut d10_c0 = vec![Complex::new(0.0, 0.0); H_SUB];
+        let mut d10_c1 = vec![Complex::new(0.0, 0.0); H_SUB];
+        let mut d10_c2 = vec![Complex::new(0.0, 0.0); H_SUB];
+        let mut r5 = 1usize;
+        for j in 0..1024 {
+            let ang = 2.0 * PI * (r5 as f64) / 8192.0;
+            let w = Complex::new(ang.cos(), ang.sin());
+            d10_c0[1024 + j] = Complex::new(1.0, 0.0);
+            d10_c1[j] = Complex::new(1.0, 0.0);
+            d10_c1[1024 + j] = Complex::new(-w.re, -w.im);
+            d10_c2[j] = w;
+            r5 = (r5 * 5) % 8192;
+        }
+        let (mut cos_perm_nat, mut cos_perm_qkv, mut cos_perm_o, mut cos_perm_id) = ([0usize; 16], [0usize; 16], [0usize; 16], [0usize; 16]);
+        for src in 0..16 {
+            cos_perm_nat[src] = brev(src, 4);
+            cos_perm_qkv[src] = brev(r_init_of_r[src], 4);
+            cos_perm_o[src] = brev(r_of_r_init[src], 4);
+            cos_perm_id[src] = src;
+        }
+        Self {
+            zeta_cr, unpack_alpha, unpack_beta, d10_c0, d10_c1, d10_c2,
+            cos_perm_nat, cos_perm_qkv, cos_perm_o, cos_perm_id,
+            wt, cos_128, sin_128, s1_src, s2_src, s3_src, s1_inv, s2_inv, s3_inv,
+            r_init_of_r, r_of_r_init, perm_q, ft_vgain,
+        }
     }
+}
+
+/// Packed zero-giant-rotation StC stages `[3, 2, 3, 3, 4]` (all `g = 1`!):
+/// - `SinCBoot` Stage 0: `S0 (3b, ModDown)` + `S1 (2b, FusedRescale)` (`22` diags vs `63`, `0` giant rots!)
+/// - `StC_2048 + D_10`: `S0 + S1` -> `S2 (3b, ModDown)` + `S3 (3b, FusedRescale)` (`52` diags vs `126 + D_10`, `0` giant rots!)
+/// - `CCMM stc_high`: `S2 + S3` (`top=6 -> 4`) -> `S4 (4b folded to 16 diags, g=1, offset=+2, top=4 -> 3)` (`46` diags vs `126`, `0` giant rots!)
+struct PackedStcStageSpec {
+    geom: LtGeom,
+    coeffs: Vec<Vec<i128>>,
+    width: usize,
+    top: usize,
+    end: LtEnd,
+    pt_nf: f64,
+}
+
+struct PackedStcPlan {
+    sb: [PackedStcStageSpec; 2],           // S0, S1 at SinCBoot landing top -> s0
+    cf: Vec<[PackedStcStageSpec; 4]>,      // rd=0..4: S0, S1, S2, S3 (includes D_10!)
+    cc: [PackedStcStageSpec; 3],           // CCMM stc_high: S2 (top=6), S3 (top=6->4), S4 (top=4->3, offset=+2)
+    s3_acc_shift: i64,                     // -2046 mod SLOTS
+}
+
+impl PackedStcPlan {
+    fn build(
+        chain: &Chain, cb: u32, st_tbl: &pc_core::scale::ScaleTables,
+        sb_in_top: usize, cf_in_tops: [usize; 4], pstc_b8: bool,
+    ) -> Res<Self> {
+        let n = chain.n;
+        let l = SLOTS;
+        let m4 = l as u32;
+        let pows = ksi_pows(4 * m4);
+        let rg = rot_group(m4, 4 * m4);
+        let c1 = coeff_decoding_one_level(&pows, &rg, false);
+        let collapse_stc = |base: usize, nl: usize| -> Vec<Vec<C64>> {
+            let nz = (1usize << (nl + 1)) - 1;
+            let mut cs = vec![vec![C64::ZERO; l]; nz];
+            cs[0] = c1[base].clone();
+            cs[1] = c1[15 + base].clone();
+            cs[2] = c1[30 + base].clone();
+            for lv in 1..nl {
+                let prev = std::mem::replace(&mut cs, vec![vec![C64::ZERO; l]; nz]);
+                for t in 0..3usize {
+                    let shift = match t { 0 => 0usize, 1 => 1usize << lv, _ => 1usize << (lv + 1) };
+                    for u in 0..((1usize << (lv + 1)) - 1) {
+                        for k in 0..l {
+                            cs[u + shift][k] += c1[base + lv + t * 15][k] * prev[u][k];
+                        }
+                    }
+                }
+            }
+            cs
+        };
+        let (g_b3, b_g3) = if pstc_b8 { (8u32, 2u32) } else { (16u32, 1u32) };
+        let specs_def: [(usize, usize, u32, u32); 5] = [
+            (0, 3, b_g3, g_b3), // S0: bits 0..3,  stride=1,    15 diags
+            (3, 2, 1, 8),       // S1: bits 3..5,  stride=8,     7 diags
+            (5, 3, b_g3, g_b3), // S2: bits 5..8,  stride=32,   15 diags
+            (8, 3, b_g3, g_b3), // S3: bits 8..11, stride=256,  15 diags (INCLUDES D_10!)
+            (11, 4, 2, 16),     // S4: bits 11..15, stride=2048, 31 diags -> folded to 16 diags, g_step=1!
+        ];
+        let mut stc5 = Vec::with_capacity(5);
+        for (si, &(base, nl, b_giant, g_baby)) in specs_def.iter().enumerate() {
+            stc5.push(FftStage {
+                s: si as u32,
+                stride: 1u32 << base,
+                b: b_giant,
+                g: g_baby,
+                diags: collapse_stc(base, nl),
+            });
+        }
+        // Self-verify against stock cts_stc_factors [5, 5, 5] to < 1e-11!
+        let f_ref = cts_stc_factors(n, m4, [cb, 3], [0, 32], 1.0, 1.0)?;
+        let lay_ref = f_ref.fides_layout();
+        let probe: Vec<C64> = (0..l).map(|k| C64::new(((k + 17) % 997) as f64 / 997.0, ((k * 3 + 5) % 421) as f64 / 421.0)).collect();
+        let ref_s0 = f_ref.stc[0].apply(&probe);
+        let got_s0 = stc5[1].apply(&stc5[0].apply(&probe));
+        let err0 = ref_s0.iter().zip(&got_s0).map(|(&a, &b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err0 < 1e-11, "PackedStc S0+S1 mismatch: {err0:.3e}");
+        let ref_all = f_ref.stc.iter().fold(probe.clone(), |v, st| st.apply(&v));
+        let got_all = stc5.iter().fold(probe, |v, st| st.apply(&v));
+        let err_all = ref_all.iter().zip(&got_all).map(|(&a, &b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err_all < 1e-11, "PackedStc S0..S4 mismatch: {err_all:.3e}");
+
+        // Compute exact FIDESlib pts & offsets starting from CtS acc_load (= +1 mod 32768)!
+        let mut acc_load: i64 = 1; // exact CtS acc_load mod SLOTS!
+        let mut pts5: Vec<Vec<Vec<C64>>> = Vec::with_capacity(5);
+        let mut geoms5: Vec<LtGeom> = Vec::with_capacity(5);
+        let mut s3_acc = 0i64;
+        for (si, st) in stc5.iter().enumerate() {
+            let ri0 = (-(st.center()) * st.stride as i64).rem_euclid(l as i64);
+            acc_load += ri0;
+            let rot = (-acc_load).rem_euclid(l as i64);
+            if si == 1 {
+                assert_eq!(rot as u32, lay_ref.stc[0].pt_rotation, "PackedStc S0+S1 pt_rotation mismatch");
+            }
+            if si == 3 {
+                s3_acc = acc_load.rem_euclid(l as i64);
+                assert_eq!(s3_acc, (-2046i64).rem_euclid(l as i64), "PackedStc S3 acc_load mismatch");
+            }
+            let pts: Vec<Vec<C64>> = (0..st.num_diags()).map(|d| rotate_left(&st.bsgs_diag(d), rot)).collect();
+            let offset = if si == 4 {
+                let off4 = acc_load.rem_euclid(l as i64);
+                assert_eq!(off4, lay_ref.stc[2].rot_out[0].rem_euclid(l as i64), "PackedStc S4 offset mismatch");
+                off4
+            } else {
+                0
+            };
+            pts5.push(pts);
+            geoms5.push(LtGeom { b: st.g as usize, g: st.b as usize, stride: st.stride as usize, npts: st.num_diags(), offset });
+        }
+
+        let mk_spec = |si: usize, top: usize, end: LtEnd, pt_nf: f64| -> Res<PackedStcStageSpec> {
+            let (geom, coeffs) = fold_periodic_giants(n, geoms5[si], diag_coeffs(chain, &pts5[si], pt_nf)?);
+            let width = stage_width(n, &coeffs);
+            Ok(PackedStcStageSpec { geom, coeffs, width, top, end, pt_nf })
+        };
+        let mk_pair = |si_a: usize, si_b: usize, top: usize| -> Res<(PackedStcStageSpec, PackedStcStageSpec)> {
+            assert_eq!(st_tbl.drop[top], 2, "PackedStc pair expects drop=2 at top={top}");
+            let sf = st_tbl.sf(top as i32)?;
+            let nf_a = sf.sqrt();
+            let nf_b = sf / nf_a;
+            Ok((mk_spec(si_a, top, LtEnd::ModDown, nf_a)?, mk_spec(si_b, top, LtEnd::FusedRescale, nf_b)?))
+        };
+
+        let (sb0, sb1) = mk_pair(0, 1, sb_in_top)?;
+        let mut cf = Vec::with_capacity(4);
+        for rd in 0..4usize {
+            let top0 = cf_in_tops[rd];
+            let top1 = top0 - st_tbl.drop[top0];
+            let (a0, a1) = mk_pair(0, 1, top0)?;
+            let (a2, a3) = mk_pair(2, 3, top1)?;
+            cf.push([a0, a1, a2, a3]);
+        }
+        let q67 = (chain.q[6] as f64) * (chain.q[7] as f64);
+        let cc2 = mk_spec(2, 7, LtEnd::ModDown, q67.sqrt())?;
+        let cc3 = mk_spec(3, 7, LtEnd::FusedRescale, q67 / q67.sqrt())?;
+        let scale_dec = (chain.q[0] as f64) * (chain.q[1] as f64) / st_tbl.sf_real_openfhe[0];
+        let cc4 = mk_spec(4, 4, LtEnd::ModDown, (chain.q[4] as f64) * scale_dec)?;
+        println!(
+            "  [packed-stc] Verified <1e-11 (err0={err0:.2e}, err_all={err_all:.2e}) | all 5 stages g=1: S0={} S1={} S2={} S3={} S4={} diags (s3_shift={s3_acc})",
+            sb0.geom.npts, sb1.geom.npts, cc2.geom.npts, cc3.geom.npts, cc4.geom.npts
+        );
+        Ok(Self { sb: [sb0, sb1], cf, cc: [cc2, cc3, cc4], s3_acc_shift: s3_acc })
+    }
+
+    fn all_specs(&self) -> Vec<&PackedStcStageSpec> {
+        let mut v = Vec::new();
+        for s in &self.sb { v.push(s); }
+        for arr in &self.cf { for s in arr { v.push(s); } }
+        for s in &self.cc { v.push(s); }
+        v
+    }
+
+    fn bytes(&self, lay: &Layout, primes: &[u64], k_max: usize) -> Res<usize> {
+        let mut b = 0usize;
+        for s in self.all_specs() {
+            b += LtStage::<W>::plan_bytes_with(lay, primes, &s.geom, s.top, s.end, k_max, lay.kp, false)?;
+            b += LtPts::<W>::bytes(s.geom.npts, s.top + 1 + lay.kp, s.width);
+        }
+        Ok(b + (32 << 20))
+    }
+
+    fn build_dev<'a>(
+        &self, arena: &'a pc_cuda::Arena, s: &pc_cuda::Stream<Compute>, ctx: &Context<'_, W, M>,
+        keys: &KeySet<'a, W>, stage_ptrs: Option<(*const c_void, *const c_void)>,
+        k_max: usize, lt_grp: i32, ks_src: KskSource, lt_regen: usize,
+    ) -> Res<PackedStc<'a>> {
+        let mk_dev = |sp: &PackedStcStageSpec| -> Res<LtStage<'a, W>> {
+            let pts = LtPts::new(arena, s, ctx, sp.top, PtSource::Coeffs(&sp.coeffs))?;
+            let mut st = LtStage::new(arena, s, ctx, sp.geom, sp.top, sp.end, sp.pt_nf, pts, keys, stage_ptrs, k_max)?;
+            st.group = lt_grp;
+            st.set_baby(ks_src)?;
+            if ks_src == KskSource::Regen { st.set_regen_digits(lt_regen)?; }
+            Ok(st)
+        };
+        let sb = [mk_dev(&self.sb[0])?, mk_dev(&self.sb[1])?];
+        let mut cf = Vec::with_capacity(4);
+        for arr in &self.cf {
+            cf.push([mk_dev(&arr[0])?, mk_dev(&arr[1])?, mk_dev(&arr[2])?, mk_dev(&arr[3])?]);
+        }
+        let cc = [mk_dev(&self.cc[0])?, mk_dev(&self.cc[1])?, mk_dev(&self.cc[2])?];
+        Ok(PackedStc { sb, cf, cc, s3_acc_shift: self.s3_acc_shift })
+    }
+}
+
+struct PackedStc<'a> {
+    sb: [LtStage<'a, W>; 2],
+    cf: Vec<[LtStage<'a, W>; 4]>,
+    cc: [LtStage<'a, W>; 3],
+    s3_acc_shift: i64,
 }
 
 /// Server cryptographic engine — holds ONLY PUBLIC KEYS (`secret_on_server = false` enforced by Rust's type system!).
@@ -673,6 +942,7 @@ struct Eng<'a> {
     ops: Ops<'a, W>,
     work: BtsWork<'a, W>,
     route: StcFirstRoute<'a, W, M>,
+    packed_stc: Option<PackedStc<'a>>,
     cc: Ccmm<'a, 'a, W>,
     cf_h: *mut c_void,
     enc: Encoder,
@@ -684,13 +954,18 @@ struct Eng<'a> {
     relin_g: KeyGroup<'a>,
     conj_g: KeyGroup<'a>,
     rot_g: BTreeMap<i64, KeyGroup<'a>>,
+    hoist_g: HashMap<String, KeyGroup<'a>>,
     st_sb: pc_gpu::bts::BtsState,
     st_cf: [Option<pc_gpu::bts::BtsState>; 4],
     cf_out_lv: [u32; 4],
+    cf_out_lv_2048: [u32; 4],
     nf_ref: f64,
     nf_split: f64,
-    c_unit: f64, // exact public SinCBoot output scale per unit (fa * fb) on merged cts
+    nf_split_rd3: f64,
+    c_unit: f64, // exact public SinCBoot(rd=0) output scale per unit (fa * fb) on merged cts
+    c_unit_rd3: f64, // exact public SinCBoot(rd=3) output scale per unit (fa * fb) on merged cts (PVM!)
     lift_cf_scale: [f64; 4], // exact public lift_from_cf(rd) output scale per unit integer coeff m_out
+    lift_cf_scale_2048: [f64; 4], // exact public lift_from_cf_2048(rd)+fused_d10 output scale per unit m_out
     op_lv: u32,
     bottom_lv: u32,
     lay: Layout,
@@ -698,6 +973,14 @@ struct Eng<'a> {
     cf_rd: u32,
     cf_lift_cf: u32,
     cb: u32,
+    use_stc2048: bool,
+    qkv_rd: u32,
+    gu_rd31: u32,
+    gu_rd15: u32,
+    od_rd: u32,
+    l31_fast: bool,
+    ks_src: KskSource,
+    cf_slot: u32,
 }
 
 impl<'a> Drop for Eng<'a> {
@@ -728,6 +1011,7 @@ struct WorkBufs<'a> {
     e_16: Ct<'a, W>,         // k=16
     p_16: Ct<'a, W>,         // k=16
     outs16: Vec<Ct<'a, W>>,  // 16 x k=1
+    sb_k8: Ct<'a, W>,        // k=8 batched SinCBoot output (QKM / PVM)!
     // GU / SwiGLU banks: 7 x k=8 (56 cts) + 4 x k=8 (32 cts) + batched k=7 BOS/t1 split!
     gu_cts: Vec<Ct<'a, W>>,  // 7 x k=8
     gu_bos0: Ct<'a, W>,      // k=8 (used as k=7: r=0 only, scaled by ratio_b)
@@ -1036,36 +1320,58 @@ impl<'a> Eng<'a> {
         let r = step.rem_euclid(SLOTS as i64);
         if r == 0 { return self.copy(src, dst); }
         dst.buf.k = src.buf.k;
-        let kc = KsCfg { plans: &self.kplans, source: KskSource::Regen };
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
         let grp = self.rot_g.get(&r).ok_or_else(|| format!("missing rot key for step {step} (mod={r})"))?;
         rotate(&self.ctx, &mut self.ex, kc, &self.sh, grp, src, r, dst)?;
         Ok(())
     }
 
+    fn rot_hoisted(&mut self, name: &str, src: &Ct<'a, W>, steps: &[i64], outs: &mut [&mut Ct<'a, W>]) -> Res<()> {
+        for o in outs.iter_mut() { o.buf.k = src.buf.k; }
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
+        let grp = self.hoist_g.get(name).ok_or_else(|| format!("missing hoisted rot group {name}"))?;
+        pc_gpu::rotate::rotate_hoisted(&self.ctx, &mut self.ex, kc, &self.sh, grp, src, steps, outs)?;
+        Ok(())
+    }
+
     fn conj(&mut self, src: &Ct<'a, W>, dst: &mut Ct<'a, W>) -> Res<()> {
         dst.buf.k = src.buf.k;
-        let kc = KsCfg { plans: &self.kplans, source: KskSource::Regen };
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
         conjugate(&self.ctx, &mut self.ex, kc, &self.sh, &self.conj_g, src, dst)?;
         Ok(())
     }
 
     fn mult(&mut self, a: &Ct<'a, W>, b: &Ct<'a, W>, out: &mut Ct<'a, W>, rescale: bool) -> Res<()> {
         out.buf.k = a.buf.k;
-        let kc = KsCfg { plans: &self.kplans, source: KskSource::Regen };
-        self.ops.mult(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, a, b)?;
-        if rescale { self.ops.rescale(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(out))?; }
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
+        if rescale {
+            self.ops.mult_rescale(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, Some(a), Some(b), false)?;
+        } else {
+            self.ops.mult(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, a, b)?;
+        }
         Ok(())
     }
 
     fn square(&mut self, a: &Ct<'a, W>, out: &mut Ct<'a, W>, rescale: bool) -> Res<()> {
         out.buf.k = a.buf.k;
-        let kc = KsCfg { plans: &self.kplans, source: KskSource::Regen };
-        self.ops.square(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, a)?;
-        if rescale { self.ops.rescale(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(out))?; }
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
+        if rescale {
+            self.ops.mult_rescale(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, Some(a), None, false)?;
+        } else {
+            self.ops.square(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, a)?;
+        }
         Ok(())
     }
 
-    fn lift_slot(&mut self, ct: &mut Ct<'a, W>, rd: u32, cf: u32) -> Res<()> {
+    fn square_dbl_rescale(&mut self, a: &Ct<'a, W>, out: &mut Ct<'a, W>) -> Res<()> {
+        out.buf.k = a.buf.k;
+        let kc = KsCfg { plans: &self.kplans, source: self.ks_src };
+        self.ops.mult_rescale(&self.ctx, &mut self.ex, kc, &self.sh, &self.relin_g, out, Some(a), None, true)?;
+        Ok(())
+    }
+
+    fn lift_slot(&mut self, ct: &mut Ct<'a, W>, rd: u32, _cf: u32) -> Res<()> {
+        let cf = self.cf_slot;
         let r = Route { cf: Some(cf), stc_first: true, real: false, raise_drop: rd, ..Route::dense() };
         let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
         let mut call = BtsCall::begin(StagedRef::StcFirst(&self.route), &cx, std::slice::from_ref(ct), &r, CallOpts::default())?;
@@ -1075,8 +1381,7 @@ impl<'a> Eng<'a> {
     }
 
     /// Lift live CF output Ct directly from top=1 coeff domain (q[0..1]) via HalfBTS(Phase::Split, rd, cf=13)
-    /// followed by `stc_high(skip_mask=0)` AFTER `2^CF`! Zero `2^CF` StC noise amplification -> 14.5b precision
-    /// AND works cleanly at `rd=0` (top=16), `rd=1` (top=14), and `rd=3` (top=11)!
+    /// followed by `stc_high(skip_mask=0)` AFTER `2^CF`!
     fn lift_from_cf(&mut self, ct: &mut Ct<'a, W>, rd: u32, _cf: u32) -> Res<f64> {
         ntt::forward(&self.ctx, &self.ex.compute, &mut ct.buf, Span::Q { top: 1 }, Parts::Both)?;
         let sf1 = self.ctx.scale.sf(1)?;
@@ -1092,6 +1397,257 @@ impl<'a> Eng<'a> {
         let spec = StcHigh { slots: SLOTS as u32, out_level: out_lv, factor: 1.0, skip_mask: 0, nf_ref: 0.0 };
         pc_gpu::bts::Staged::stc_high(&self.route, &mut cx, std::slice::from_mut(ct), &spec)?;
         Ok(self.lift_cf_scale[rd as usize])
+    }
+
+    /// Fast StC_2048 Lift: HalfBTS(Phase::Split, rd) + Packed StC `[3,2,3,3]` (includes D_10, 52 diags, 0 giant rots!)
+    /// or fallback `stc_high(skip_mask = 4)`!
+    fn lift_from_cf_2048(&mut self, ct: &mut Ct<'a, W>, rd: u32) -> Res<f64> {
+        ntt::forward(&self.ctx, &self.ex.compute, &mut ct.buf, Span::Q { top: 1 }, Parts::Both)?;
+        let sf1 = self.ctx.scale.sf(1)?;
+        let mut m = CtMeta::new(self.bottom_lv, 1).with_nf(sf1);
+        m.slots = SLOTS as u32;
+        ct.meta = m;
+        let st_cf = self.st_cf[rd as usize].as_ref().ok_or("unsupported rd for lift_from_cf_2048")?.clone();
+        let out_lv = self.cf_out_lv_2048[rd as usize];
+        let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
+        let mut call = BtsCall::resume(StagedRef::StcFirst(&self.route), st_cf, Phase::Split, CallOpts { prescaled: true, own_cf: false });
+        call.run_to(&mut cx, std::slice::from_mut(ct), Phase::Done)?;
+        cx.ops.realize(&self.ctx, cx.ex, &self.sh, std::slice::from_mut(ct))?;
+        if let Some(ref pstc) = self.packed_stc {
+            let st4 = &pstc.cf[rd as usize];
+            let k = ct.k();
+            let top0 = st4[0].top;
+            let top1 = st4[2].top;
+            assert_eq!(ct.top(self.ctx.shape)?, top0);
+            let mut nf = ct.meta.nf;
+            for st in st4 {
+                st.run(&mut cx, &mut ct.buf, k, self.ks_src)?;
+            }
+            nf *= self.ctx.scale.sf(top0 as i32)? / ((self.ctx.chain.q[top0 - 1] as f64) * (self.ctx.chain.q[top0] as f64));
+            nf *= self.ctx.scale.sf(top1 as i32)? / ((self.ctx.chain.q[top1 - 1] as f64) * (self.ctx.chain.q[top1] as f64));
+            ct.meta = CtMeta::new(out_lv, 1).with_nf(nf);
+            ct.meta.slots = SLOTS as u32;
+        } else {
+            let spec = StcHigh { slots: SLOTS as u32, out_level: out_lv, factor: 1.0, skip_mask: 4, nf_ref: 0.0 };
+            pc_gpu::bts::Staged::stc_high(&self.route, &mut cx, std::slice::from_mut(ct), &spec)?;
+        }
+        Ok(self.lift_cf_scale_2048[rd as usize])
+    }
+
+    /// Ultra-fast 1-rot Orbits unpack after Packed StC `[3,2,3,3]` (D_10 ALREADY fused inside S3!):
+    /// Replaces 3 hoisted rots + 6 mult_pts + 1 conj with ONLY 1 rot (-2046) + 2 mult_pts + 1 conj!
+    #[allow(clippy::too_many_arguments)]
+    fn orbits_unpack_after_s3(
+        &mut self, x_s3: &Ct<'a, W>, out: &mut Ct<'a, W>,
+        inv_scale: f64, r0_extra: f64, r1_extra: f64,
+        tmp: &mut [Ct<'a, W>],
+    ) -> Res<()> {
+        let shift = self.packed_stc.as_ref().unwrap().s3_acc_shift;
+        let (t0, tr) = tmp.split_at_mut(1);
+        let (t1, t2) = tr.split_at_mut(1);
+        self.rot(x_s3, shift, &mut t0[0])?;
+        let alpha_u = self.pub_tbl.unpack_alpha.clone();
+        let beta_u = self.pub_tbl.unpack_beta.clone();
+        let tag_s = format!("{:x}_{:x}_{:x}", inv_scale.to_bits(), r0_extra.to_bits(), r1_extra.to_bits());
+        let mk_diag = |is_b: bool| -> Vec<Complex> {
+            let mut diag = vec![Complex::new(0.0, 0.0); SLOTS];
+            for c in 0..T_COS {
+                let sc = inv_scale * if c == 0 { r0_extra } else { r1_extra };
+                if sc == 0.0 { continue; }
+                let base = c * H_SUB;
+                for j in 0..H_SUB {
+                    let u = if is_b { Complex::new(beta_u[j].re, -beta_u[j].im) } else { alpha_u[j] };
+                    diag[base + j] = u * sc;
+                }
+            }
+            diag
+        };
+        self.mult_pt_c(&format!("upk_a_{tag_s}"), &t0[0], out, true, || mk_diag(false))?;
+        self.mult_pt_c(&format!("upk_b_{tag_s}"), &t0[0], &mut t1[0], true, || mk_diag(true))?;
+        self.conj(&t1[0], &mut t2[0])?;
+        self.add_in(out, &t2[0])?;
+        Ok(())
+    }
+
+    /// Dual-output Orbits unpack after Packed StC `[3,2,3,3]` sharing ONE rot (-2046)!
+    #[allow(clippy::too_many_arguments)]
+    fn orbits_unpack_after_s3_pair(
+        &mut self, x_s3: &Ct<'a, W>,
+        out1: &mut Ct<'a, W>, inv1: f64, r0_1: f64, r1_1: f64,
+        out2: &mut Ct<'a, W>, inv2: f64, r0_2: f64, r1_2: f64,
+        tmp: &mut [Ct<'a, W>],
+    ) -> Res<()> {
+        let shift = self.packed_stc.as_ref().unwrap().s3_acc_shift;
+        let (t0, tr) = tmp.split_at_mut(1);
+        let (t1, t2) = tr.split_at_mut(1);
+        self.rot(x_s3, shift, &mut t0[0])?;
+        let alpha_u = self.pub_tbl.unpack_alpha.clone();
+        let beta_u = self.pub_tbl.unpack_beta.clone();
+        for (dst, inv_s, r0e, r1e) in [(out1, inv1, r0_1, r1_1), (out2, inv2, r0_2, r1_2)] {
+            let tag_s = format!("{:x}_{:x}_{:x}", inv_s.to_bits(), r0e.to_bits(), r1e.to_bits());
+            let mk_diag = |is_b: bool| -> Vec<Complex> {
+                let mut diag = vec![Complex::new(0.0, 0.0); SLOTS];
+                for c in 0..T_COS {
+                    let sc = inv_s * if c == 0 { r0e } else { r1e };
+                    if sc == 0.0 { continue; }
+                    let base = c * H_SUB;
+                    for j in 0..H_SUB {
+                        let u = if is_b { Complex::new(beta_u[j].re, -beta_u[j].im) } else { alpha_u[j] };
+                        diag[base + j] = u * sc;
+                    }
+                }
+                diag
+            };
+            self.mult_pt_c(&format!("upk_a_{tag_s}"), &t0[0], dst, true, || mk_diag(false))?;
+            self.mult_pt_c(&format!("upk_b_{tag_s}"), &t0[0], &mut t1[0], true, || mk_diag(true))?;
+            self.conj(&t1[0], &mut t2[0])?;
+            self.add_in(dst, &t2[0])?;
+        }
+        Ok(())
+    }
+
+    /// Fused 1-Depth `D_10 + Orbits_unpack` right after `lift_from_cf_2048`:
+    /// Replaces StC Stage 2 (11 rots + 31 mult_pts + 1 depth) + inv_16dft_unpack (9 rots + 32 mult_pts + 1 depth)
+    /// with ONE hoisted ModUp (`[-1022, +2, -2046]`) + 6 mult_pts + 1 conj + 1 total depth!
+    /// Needs `tmp.len() >= 5` matching `x_s1.k()`.
+    #[allow(clippy::too_many_arguments)]
+    fn fused_d10_orbits_unpack(
+        &mut self, x_s1: &Ct<'a, W>, out: &mut Ct<'a, W>,
+        inv_scale: f64, r0_extra: f64, r1_extra: f64,
+        tmp: &mut [Ct<'a, W>],
+    ) -> Res<()> {
+        let (t0, tr) = tmp.split_at_mut(1);
+        let (t1, tr) = tr.split_at_mut(1);
+        let (t2, tr) = tr.split_at_mut(1);
+        let (t3, t4) = tr.split_at_mut(1);
+        // x0 = z10[k], xp = z10[k+1024], xm = z10[k-1024] via ONE hoisted ModUp!
+        self.rot_hoisted("d10", x_s1, &[-1022, 2, -2046], &mut [&mut t0[0], &mut t1[0], &mut t2[0]])?;
+        let alpha_u = self.pub_tbl.unpack_alpha.clone();
+        let beta_u = self.pub_tbl.unpack_beta.clone();
+        let c0 = self.pub_tbl.d10_c0.clone();
+        let c1 = self.pub_tbl.d10_c1.clone();
+        let c2 = self.pub_tbl.d10_c2.clone();
+        let tag_s = format!("{:x}_{:x}_{:x}", inv_scale.to_bits(), r0_extra.to_bits(), r1_extra.to_bits());
+        let mk_diag = |is_b: bool, ci: &[Complex]| -> Vec<Complex> {
+            let mut diag = vec![Complex::new(0.0, 0.0); SLOTS];
+            for c in 0..T_COS {
+                let sc = inv_scale * if c == 0 { r0_extra } else { r1_extra };
+                if sc == 0.0 { continue; }
+                let base = c * H_SUB;
+                for j in 0..H_SUB {
+                    let cj = ci[j];
+                    if cj.re == 0.0 && cj.im == 0.0 { continue; }
+                    let u = if is_b { Complex::new(beta_u[j].re, -beta_u[j].im) } else { alpha_u[j] };
+                    diag[base + j] = (u * cj) * sc;
+                }
+            }
+            diag
+        };
+        // y_a = xm*(A*c0) + x0*(A*c1) + xp*(A*c2) -> rescale -> out
+        let ka0 = format!("d10_a0_{tag_s}");
+        let ka1 = format!("d10_a1_{tag_s}");
+        let ka2 = format!("d10_a2_{tag_s}");
+        self.mult_pt_c(&ka0, &t2[0], out, false, || mk_diag(false, &c0))?;
+        self.mult_pt_c(&ka1, &t0[0], &mut t4[0], false, || mk_diag(false, &c1))?;
+        self.add_in(out, &t4[0])?;
+        self.mult_pt_c(&ka2, &t1[0], &mut t4[0], false, || mk_diag(false, &c2))?;
+        self.add_in(out, &t4[0])?;
+        self.rescale(out)?;
+        // y_b = xm*(conj(B)*c0) + x0*(conj(B)*c1) + xp*(conj(B)*c2) -> rescale -> conj -> out += conj(y_b)
+        let kb0 = format!("d10_b0_{tag_s}");
+        let kb1 = format!("d10_b1_{tag_s}");
+        let kb2 = format!("d10_b2_{tag_s}");
+        self.mult_pt_c(&kb0, &t2[0], &mut t3[0], false, || mk_diag(true, &c0))?;
+        self.mult_pt_c(&kb1, &t0[0], &mut t4[0], false, || mk_diag(true, &c1))?;
+        self.add_in(&mut t3[0], &t4[0])?;
+        self.mult_pt_c(&kb2, &t1[0], &mut t4[0], false, || mk_diag(true, &c2))?;
+        self.add_in(&mut t3[0], &t4[0])?;
+        self.rescale(&mut t3[0])?;
+        self.conj(&t3[0], &mut t4[0])?;
+        self.add_in(out, &t4[0])?;
+        Ok(())
+    }
+
+    /// Dual-output fused D_10 + Orbits_unpack for `gu_bos0` and `gu_t10` sharing ONE hoisted ModUp (`[-1022, +2, -2046]`)!
+    #[allow(clippy::too_many_arguments)]
+    fn fused_d10_orbits_unpack_pair(
+        &mut self, x_s1: &Ct<'a, W>,
+        out1: &mut Ct<'a, W>, inv1: f64, r0_1: f64, r1_1: f64,
+        out2: &mut Ct<'a, W>, inv2: f64, r0_2: f64, r1_2: f64,
+        tmp: &mut [Ct<'a, W>],
+    ) -> Res<()> {
+        let (t0, tr) = tmp.split_at_mut(1);
+        let (t1, tr) = tr.split_at_mut(1);
+        let (t2, tr) = tr.split_at_mut(1);
+        let (t3, t4) = tr.split_at_mut(1);
+        self.rot_hoisted("d10", x_s1, &[-1022, 2, -2046], &mut [&mut t0[0], &mut t1[0], &mut t2[0]])?;
+        let alpha_u = self.pub_tbl.unpack_alpha.clone();
+        let beta_u = self.pub_tbl.unpack_beta.clone();
+        let c0 = self.pub_tbl.d10_c0.clone();
+        let c1 = self.pub_tbl.d10_c1.clone();
+        let c2 = self.pub_tbl.d10_c2.clone();
+        for (dst, inv_s, r0e, r1e) in [(out1, inv1, r0_1, r1_1), (out2, inv2, r0_2, r1_2)] {
+            let tag_s = format!("{:x}_{:x}_{:x}", inv_s.to_bits(), r0e.to_bits(), r1e.to_bits());
+            let mk_diag = |is_b: bool, ci: &[Complex]| -> Vec<Complex> {
+                let mut diag = vec![Complex::new(0.0, 0.0); SLOTS];
+                for c in 0..T_COS {
+                    let sc = inv_s * if c == 0 { r0e } else { r1e };
+                    if sc == 0.0 { continue; }
+                    let base = c * H_SUB;
+                    for j in 0..H_SUB {
+                        let cj = ci[j];
+                        if cj.re == 0.0 && cj.im == 0.0 { continue; }
+                        let u = if is_b { Complex::new(beta_u[j].re, -beta_u[j].im) } else { alpha_u[j] };
+                        diag[base + j] = (u * cj) * sc;
+                    }
+                }
+                diag
+            };
+            self.mult_pt_c(&format!("d10_a0_{tag_s}"), &t2[0], dst, false, || mk_diag(false, &c0))?;
+            self.mult_pt_c(&format!("d10_a1_{tag_s}"), &t0[0], &mut t4[0], false, || mk_diag(false, &c1))?;
+            self.add_in(dst, &t4[0])?;
+            self.mult_pt_c(&format!("d10_a2_{tag_s}"), &t1[0], &mut t4[0], false, || mk_diag(false, &c2))?;
+            self.add_in(dst, &t4[0])?;
+            self.rescale(dst)?;
+            self.mult_pt_c(&format!("d10_b0_{tag_s}"), &t2[0], &mut t3[0], false, || mk_diag(true, &c0))?;
+            self.mult_pt_c(&format!("d10_b1_{tag_s}"), &t0[0], &mut t4[0], false, || mk_diag(true, &c1))?;
+            self.add_in(&mut t3[0], &t4[0])?;
+            self.mult_pt_c(&format!("d10_b2_{tag_s}"), &t1[0], &mut t4[0], false, || mk_diag(true, &c2))?;
+            self.add_in(&mut t3[0], &t4[0])?;
+            self.rescale(&mut t3[0])?;
+            self.conj(&t3[0], &mut t4[0])?;
+            self.add_in(dst, &t4[0])?;
+        }
+        Ok(())
+    }
+
+    fn lift_cf_active(&mut self, ct: &mut Ct<'a, W>, rd: u32) -> Res<f64> {
+        if self.use_stc2048 {
+            self.lift_from_cf_2048(ct, rd)
+        } else {
+            self.lift_from_cf(ct, rd, self.cf_lift_cf)
+        }
+    }
+
+    fn lift_scale_active(&self, rd: u32) -> f64 {
+        if self.use_stc2048 { self.lift_cf_scale_2048[rd as usize] } else { self.lift_cf_scale[rd as usize] }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_cf_active(
+        &mut self, x: &Ct<'a, W>, out: &mut Ct<'a, W>,
+        inv_scale: f64, r_out_natural: bool, r0_extra: f64, r1_extra: f64,
+        tmp: &mut [Ct<'a, W>],
+    ) -> Res<()> {
+        if self.use_stc2048 {
+            if self.packed_stc.is_some() {
+                self.orbits_unpack_after_s3(x, out, inv_scale, r0_extra, r1_extra, tmp)
+            } else {
+                self.fused_d10_orbits_unpack(x, out, inv_scale, r0_extra, r1_extra, tmp)
+            }
+        } else {
+            self.inv_16dft_unpack(x, out, inv_scale, r_out_natural, r0_extra, r1_extra, tmp)
+        }
     }
 
     /// Exact minimal-depth Chebyshev Paterson-Stockmeyer evaluation (deg 1..31) on K-batched Ct!
@@ -1117,26 +1673,22 @@ impl<'a> Eng<'a> {
         }
         if deg >= 2 {
             let (s0, s1) = tmp.split_at_mut(1);
-            self.square(&s0[0], &mut s1[0], true)?;
-            self.double_in(&mut s1[0])?;
+            self.square_dbl_rescale(&s0[0], &mut s1[0])?;
             self.add_scalar_in(&mut s1[0], -1.0)?;
         }
         if deg >= 4 {
             let (s0, s1) = tmp.split_at_mut(2);
-            self.square(&s0[1], &mut s1[0], true)?;
-            self.double_in(&mut s1[0])?;
+            self.square_dbl_rescale(&s0[1], &mut s1[0])?;
             self.add_scalar_in(&mut s1[0], -1.0)?;
         }
         if deg >= 8 {
             let (s0, s1) = tmp.split_at_mut(3);
-            self.square(&s0[2], &mut s1[0], true)?;
-            self.double_in(&mut s1[0])?;
+            self.square_dbl_rescale(&s0[2], &mut s1[0])?;
             self.add_scalar_in(&mut s1[0], -1.0)?;
         }
         if deg >= 16 {
             let (s0, s1) = tmp.split_at_mut(4);
-            self.square(&s0[3], &mut s1[0], true)?;
-            self.double_in(&mut s1[0])?;
+            self.square_dbl_rescale(&s0[3], &mut s1[0])?;
             self.add_scalar_in(&mut s1[0], -1.0)?;
         }
         let (basis, scratch) = tmp.split_at_mut(5);
@@ -1201,12 +1753,10 @@ impl<'a> Eng<'a> {
         Ok(())
     }
 
-    /// Forward 16-slot BSGS6 DFT (6 rotations, depth 1!) -> INTT(top=1) ready for CF dnum=2 Orbits!
-    /// Takes desired `target_s_in` (so integer coeffs `m_in = round(s_in_actual * u_in)`) and computes
-    /// `alpha = target_s_in / nf_after_dft` from the ACTUAL input level so `s_in_actual == target_s_in`!
+    /// Forward 16-slot BSGS6 DFT with hoisted baby rotations (1 ModUp instead of 3!) + arbitrary coset bijection `cos_perm`!
     fn fwd_16dft_to_cf(
         &mut self, x: &Ct<'a, W>, out: &mut Ct<'a, W>,
-        target_s_in: f64, r_in_natural: bool, fold_orbits_pack: bool,
+        target_s_in: f64, cos_perm: &[usize; 16], perm_tag: &str, fold_orbits_pack: bool,
         tmp: &mut [Ct<'a, W>], // needs >= 8 scratch cts matching x.k()
     ) -> Res<f64> {
         if fold_orbits_pack {
@@ -1214,30 +1764,31 @@ impl<'a> Eng<'a> {
         } else {
             self.copy(x, &mut tmp[0])?;
         }
-        // Compute exact nf after 1 mult_pt + rescale from x.meta!
         let lv_in = tmp[0].meta.level;
         let top_in = pc_shadow::meta::top_limb(self.ctx.shape, lv_in)? as usize;
         let pt_meta = PtMeta { level: lv_in, deg: 1, nf: self.ctx.scale.sf(top_in as i32)?, tag: Default::default() };
         let m_mul = self.sh.mult_pt(&tmp[0].meta, &pt_meta)?.out;
         let m_res = self.sh.rescale(&m_mul)?.out;
         let alpha = target_s_in / m_res.nf;
-        for b in 1..4 {
-            let (s0, sb) = tmp.split_at_mut(b);
-            self.rot(&s0[0], (2048 * b) as i64, &mut sb[0])?;
+        {
+            let (s0, sr) = tmp.split_at_mut(1);
+            let (s1, sr) = sr.split_at_mut(1);
+            let (s2, s3) = sr.split_at_mut(1);
+            self.rot_hoisted("fdft", &s0[0], &[2048, 4096, 6144], &mut [&mut s1[0], &mut s2[0], &mut s3[0]])?;
         }
         let pack_c = if fold_orbits_pack { Complex::new(0.5 * alpha, 0.5 * alpha) } else { Complex::new(alpha, 0.0) };
         let zeta = self.pub_tbl.zeta_cr.clone();
-        let r_of_ri = self.pub_tbl.r_of_r_init;
+        let cperm = *cos_perm;
         for g in 0..4usize {
             for b in 0..4usize {
                 let d = 4 * g + b;
-                let key = format!("fdft_{}_{}_{:x}_{}", r_in_natural as u8, fold_orbits_pack as u8, alpha.to_bits(), d);
+                let key = format!("fdft_{perm_tag}_{}_{:x}_{}", fold_orbits_pack as u8, alpha.to_bits(), d);
                 let build = || {
                     let mut diag = vec![Complex::new(0.0, 0.0); SLOTS];
                     for c2 in 0..T_COS {
                         let c = (c2 + T_COS - 4 * g) % T_COS;
                         let src_blk = (c + d) % T_COS;
-                        let r_tok = if r_in_natural { src_blk } else { r_of_ri[src_blk] };
+                        let r_tok = cperm[src_blk];
                         for j in 0..H_SUB {
                             let z = zeta[c * H_SUB + j];
                             let mut zp = pack_c;
@@ -1273,7 +1824,6 @@ impl<'a> Eng<'a> {
             }
         }
         let s_in_actual = out.meta.nf * alpha;
-        // Zero-noise drop to top=1 (q[0], q[1]) & INTT -> coeff domain directly on GPU!
         ntt::inverse(&self.ctx, &self.ex.compute, &mut out.buf, Span::Q { top: 1 }, Parts::Both)?;
         Ok(s_in_actual)
     }
@@ -1358,22 +1908,23 @@ impl<'a> Eng<'a> {
     }
 
     /// Stage 1 / RMSNorm2: 100% encrypted RMSNorm + fused ln_w + fused Orbits pack + fwd_16dft_to_cf!
-    /// Returns exact `s_in_actual` for CF dnum=2 Orbits!
+    /// Reuses conj(x) ONCE across x*conj(x) and Step 4 (zero scale drain; keeps x at natural input level!).
     #[allow(clippy::too_many_arguments)]
     fn enc_rmsnorm_to_cf(
         &mut self, x: &Ct<'a, W>, ln_w: &[f32], layer: usize, tag: &str,
         var_t0: f64, v_lo: f64, v_hi: f64, rms_c: &[f64], alpha_cf: f64,
+        cos_perm: &[usize; 16], perm_tag: &str,
         out_cf: &mut Ct<'a, W>, t1: &mut [Ct<'a, W>], t8: &mut [Ct<'a, W>],
     ) -> Res<f64> {
         let v_lo_n = v_lo / v_hi;
         let v_mid_n = 0.5 * (v_lo_n + 1.0);
         let c_v0 = (v_mid_n * v_hi) / var_t0;
         let inv_vhi = 1.0 / v_hi;
-        // 1. x_sq = x * conj(x) -> t8[0]
-        self.conj(x, &mut t8[1])?;
+        // 1. Compute conj(x) ONCE into t8[5] (reused in Step 4!), x_sq = x * conj(x) -> t8[0]
+        self.conj(x, &mut t8[5])?;
         {
-            let (s0, s1) = t8.split_at_mut(1);
-            self.mult(x, &s1[0], &mut s0[0], true)?;
+            let (s0, srest) = t8.split_at_mut(1);
+            self.mult(x, &srest[4], &mut s0[0], true)?;
         }
         // Fold j = 0..2047 into slot 2048*r + 0 (11 rots on k=8)
         for p in 0..11 {
@@ -1437,7 +1988,7 @@ impl<'a> Eng<'a> {
             self.mult(&sy0[0], &st1[0], &mut st2[0], true)?;
             self.copy(&st2[0], &mut sy0[0])?; // t1[1] = sqrt(v_hi) / sqrt(var)!
         }
-        // 3. Unpack t1[1] (k=1) back into t8[0] (k=8), unscaling by 1/sqrt(v_hi) (and tok=0 by sqrt(c_v0)/sqrt(v_hi))!
+        // 3. Unpack t1[1] (k=1) back into t8[0] (k=8) and broadcast across j=0..2047!
         let inv_sq_vhi = inv_vhi.sqrt();
         let sq_cv0 = c_v0.sqrt() * inv_sq_vhi;
         for b in 0..8usize {
@@ -1467,24 +2018,24 @@ impl<'a> Eng<'a> {
             self.rot(&s0[0], step, &mut s1[0])?;
             self.add_in(&mut s0[0], &s1[0])?;
         }
-        // 4. Fuse ln_w AND Orbits pack(h, 1) = 0.25*(1+i)*(w0 - w1)*x + 0.25*(1+i)*(w0 + w1)*conj(x)!
-        //    t8[1] = conj(x), t8[2] = x * wm + conj(x) * wp, t8[3] = t8[2] * inv_std (t8[0])
-        self.conj(x, &mut t8[1])?;
+        // 4. Fuse ln_w AND Orbits pack reusing t8[5] = conj(x) -> t8[2] * t8[0] -> t8[3]!
         let km_wm = format!("rms_wm_{layer}_{tag}");
         let km_wp = format!("rms_wp_{layer}_{tag}");
         let c14 = Complex::new(0.25, 0.25);
-        self.mult_pt_c(&km_wm, x, &mut t8[2], false, || {
-            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-            for r in 0..16 {
-                for j in 0..H_SUB {
-                    v[r * H_SUB + j] = c14 * (ln_w[j] as f64 - ln_w[j + H_SUB] as f64);
-                }
-            }
-            v
-        })?;
         {
-            let (s02, s3) = t8.split_at_mut(3);
-            self.mult_pt_c(&km_wp, &s02[1], &mut s3[0], false, || {
+            let (s04, s4rest) = t8.split_at_mut(4);
+            let (s02, s2rest) = s04.split_at_mut(2);
+            let (s2, s3) = s2rest.split_at_mut(1);
+            self.mult_pt_c(&km_wm, x, &mut s2[0], false, || {
+                let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                for r in 0..16 {
+                    for j in 0..H_SUB {
+                        v[r * H_SUB + j] = c14 * (ln_w[j] as f64 - ln_w[j + H_SUB] as f64);
+                    }
+                }
+                v
+            })?;
+            self.mult_pt_c(&km_wp, &s4rest[1], &mut s3[0], false, || {
                 let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
                 for r in 0..16 {
                     for j in 0..H_SUB {
@@ -1493,14 +2044,98 @@ impl<'a> Eng<'a> {
                 }
                 v
             })?;
-            self.add_in(&mut s02[2], &s3[0])?;
-            self.rescale(&mut s02[2])?;
-            // Multiply by inv_std (t8[0]) -> t8[3]
-            self.mult(&s02[2], &s02[0], &mut s3[0], true)?;
+            self.add_in(&mut s2[0], &s3[0])?;
+            self.rescale(&mut s2[0])?;
+            self.mult(&s2[0], &s02[0], &mut s3[0], true)?;
         }
         // 5. Forward 16-slot DFT -> INTT(top=1) ready for CF dnum=2 Orbits!
         let (s04, stmp) = t8.split_at_mut(4);
-        self.fwd_16dft_to_cf(&s04[3], out_cf, alpha_cf, true, false, stmp)
+        self.fwd_16dft_to_cf(&s04[3], out_cf, alpha_cf, cos_perm, perm_tag, false, stmp)
+    }
+
+    /// Fast k=1 RMSNorm2 for Layer 31 b=7 (tokens 112..127, NO BOS tok=0!) — 8x faster than k=8!
+    #[allow(clippy::too_many_arguments)]
+    fn enc_rmsnorm_to_cf_b7(
+        &mut self, x_b7: &Ct<'a, W>, ln_w: &[f32], layer: usize, tag: &str,
+        v_lo: f64, v_hi: f64, rms_c: &[f64], alpha_cf: f64,
+        cos_perm: &[usize; 16], perm_tag: &str,
+        out_cf: &mut Ct<'a, W>, t1: &mut [Ct<'a, W>],
+    ) -> Res<f64> {
+        let v_lo_n = v_lo / v_hi;
+        let v_mid_n = 0.5 * (v_lo_n + 1.0);
+        let inv_vhi = 1.0 / v_hi;
+        // 1. x_sq = x * conj(x) -> t1[0]
+        self.conj(x_b7, &mut t1[1])?;
+        {
+            let (s0, s1) = t1.split_at_mut(1);
+            self.mult(x_b7, &s1[0], &mut s0[0], true)?;
+        }
+        for p in 0..11 {
+            let (s0, s1) = t1.split_at_mut(1);
+            self.rot(&s0[0], 1i64 << p, &mut s1[0])?;
+            self.add_in(&mut s0[0], &s1[0])?;
+        }
+        let km = format!("rms_b7_mj0_{layer}_{tag}");
+        self.mult_pt_in_c(&km, &mut t1[0], true, || {
+            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+            for r in 0..16 { v[r * H_SUB] = Complex::new(inv_vhi / 4096.0, 0.0); }
+            v
+        })?;
+        let kp = format!("rms_b7_pad_{layer}_{tag}");
+        self.add_pt_in_c(&kp, &mut t1[0], || {
+            let mut v = vec![Complex::new(v_mid_n, 0.0); SLOTS];
+            for r in 0..16 { v[r * H_SUB] = Complex::new(1e-5 * inv_vhi, 0.0); }
+            v
+        })?;
+        self.lift_slot(&mut t1[0], 0, 13)?;
+        {
+            let (sv, srest) = t1.split_at_mut(1);
+            let (sy0, stmp) = srest.split_at_mut(1);
+            self.eval_cheb_ps(&sv[0], v_lo_n, 1.0, rms_c, &mut sy0[0], stmp)?;
+            let (st0, st12) = stmp.split_at_mut(1);
+            let (st1, st2) = st12.split_at_mut(1);
+            self.square(&sy0[0], &mut st0[0], true)?;
+            self.mult(&sv[0], &st0[0], &mut st1[0], true)?;
+            self.mult_scalar_in(&mut st1[0], Complex::new(-0.5, 0.0), true)?;
+            self.add_scalar_in(&mut st1[0], 1.5)?;
+            self.mult(&sy0[0], &st1[0], &mut st2[0], true)?;
+            self.copy(&st2[0], &mut sy0[0])?;
+        }
+        let inv_sq_vhi = inv_vhi.sqrt();
+        let ku = format!("rms_b7_unpk_{layer}_{tag}");
+        self.mult_pt_in_c(&ku, &mut t1[1], true, || {
+            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+            for r in 0..16 { v[r * H_SUB] = Complex::new(inv_sq_vhi, 0.0); }
+            v
+        })?;
+        for p in 0..11 {
+            let (s02, s2) = t1.split_at_mut(2);
+            self.rot(&s02[1], -(1i64 << p), &mut s2[0])?;
+            self.add_in(&mut s02[1], &s2[0])?;
+        }
+        // Fuse ln_w + Orbits pack -> t1[3] * t1[1] -> t1[4] -> fwd_16dft_to_cf!
+        self.conj(x_b7, &mut t1[2])?;
+        let km_wm = format!("rms_wm_{layer}_{tag}");
+        let km_wp = format!("rms_wp_{layer}_{tag}");
+        let c14 = Complex::new(0.25, 0.25);
+        self.mult_pt_c(&km_wm, x_b7, &mut t1[3], false, || {
+            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+            for r in 0..16 { for j in 0..H_SUB { v[r * H_SUB + j] = c14 * (ln_w[j] as f64 - ln_w[j + H_SUB] as f64); } }
+            v
+        })?;
+        {
+            let (s04, s4) = t1.split_at_mut(4);
+            self.mult_pt_c(&km_wp, &s04[2], &mut s4[0], false, || {
+                let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                for r in 0..16 { for j in 0..H_SUB { v[r * H_SUB + j] = c14 * (ln_w[j] as f64 + ln_w[j + H_SUB] as f64); } }
+                v
+            })?;
+            self.add_in(&mut s04[3], &s4[0])?;
+            self.rescale(&mut s04[3])?;
+            self.mult(&s04[3], &s04[1], &mut s4[0], true)?;
+        }
+        let (s05, stmp) = t1.split_at_mut(5);
+        self.fwd_16dft_to_cf(&s05[4], out_cf, alpha_cf, cos_perm, perm_tag, false, &mut stmp[..8])
     }
 
     /// Execute GPU-resident CF dnum=2 Orbits(4096,1,1) 1->M projection directly on live CtBufs!
@@ -1523,12 +2158,13 @@ impl<'a> Eng<'a> {
             w_hi.push(if b.is_i16 { std::ptr::null() } else { b.d_hi as *const i8 });
             is_i16.push(i32::from(b.is_i16));
         }
+        let on_gpu = i32::from(blocks[0].on_gpu);
         let rc = unsafe {
             cf_v2_exec_1_to_M(
                 self.cf_h,
                 in_r.base as *const u32, ct_stride, part_stride, n_cts,
                 out_bases.as_ptr(), ct_stride, part_stride, outs.len() as i32, 2,
-                w_lo.as_ptr(), w_hi.as_ptr(), is_i16.as_ptr(), 1,
+                w_lo.as_ptr(), w_hi.as_ptr(), is_i16.as_ptr(), on_gpu,
                 self.ex.compute.raw() as *mut c_void,
             )
         };
@@ -1536,7 +2172,7 @@ impl<'a> Eng<'a> {
         Ok(())
     }
 
-    /// Execute GPU-resident CF dnum=2 Orbits(4096,1,1) M->1 projection directly on live CtBufs!
+    /// Execute CF dnum=2 Orbits(4096,1,1) M->1 projection directly on live CtBufs (GPU or async pinned-host streaming)!
     fn cf_exec_Mto1(&mut self, ins: &[&Ct<'a, W>], out: &mut Ct<'a, W>, blocks: &[&OrbitsBlock]) -> Res<()> {
         let n_cts = ins[0].buf.k as i32;
         let ct_stride = self.lay.ct_words() as u64;
@@ -1546,12 +2182,13 @@ impl<'a> Eng<'a> {
         let w_lo: Vec<*const i16> = blocks.iter().map(|b| b.d_lo as *const i16).collect();
         let w_hi: Vec<*const i8> = blocks.iter().map(|b| if b.is_i16 { std::ptr::null() } else { b.d_hi as *const i8 }).collect();
         let is_i16: Vec<i32> = blocks.iter().map(|b| i32::from(b.is_i16)).collect();
+        let on_gpu = i32::from(blocks[0].on_gpu);
         let rc = unsafe {
             cf_v2_exec_M_to_1(
                 self.cf_h,
                 in_bases.as_ptr(), ct_stride, part_stride, ins.len() as i32, n_cts,
                 out.buf.r().base as *mut u32, ct_stride, part_stride, 2,
-                w_lo.as_ptr(), w_hi.as_ptr(), is_i16.as_ptr(), 1,
+                w_lo.as_ptr(), w_hi.as_ptr(), is_i16.as_ptr(), on_gpu,
                 self.ex.compute.raw() as *mut c_void,
             )
         };
@@ -1559,11 +2196,11 @@ impl<'a> Eng<'a> {
         Ok(())
     }
 
-    /// Apply 1 stage of our 3-stage collision-free 16x8 block transpose on a batched k=16 Ct!
+    /// Apply 1 stage of our 3-stage collision-free 16x8 block transpose on a batched k=16 Ct using ONE hoisted ModUp!
     fn apply_transpose_stage(
         &mut self, x: &Ct<'a, W>, out: &mut Ct<'a, W>,
         src_of_dst: &[usize; 128], extra_shift: i64, is_rev_offset: bool,
-        tag: &str, tmp: &mut [Ct<'a, W>], // needs >= 2 scratch cts matching x.k()
+        tag: &str, tmp: &mut [Ct<'a, W>], // needs >= 9 scratch cts matching x.k()
     ) -> Res<()> {
         let mut by_sh: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
         for (dst, &src) in src_of_dst.iter().enumerate() {
@@ -1574,7 +2211,16 @@ impl<'a> Eng<'a> {
             };
             by_sh.entry(sh).or_default().push(dst);
         }
+        let nz_steps: Vec<i64> = by_sh.keys().copied().filter(|&sh| sh != 0).collect();
+        let n_nz = nz_steps.len();
+        assert!(tmp.len() > n_nz, "apply_transpose_stage tmp.len()={} <= n_nz={n_nz}", tmp.len());
+        let (rot_bufs, scratch) = tmp.split_at_mut(n_nz);
+        if n_nz > 0 {
+            let mut out_refs: Vec<&mut Ct<'a, W>> = rot_bufs.iter_mut().collect();
+            self.rot_hoisted(tag, x, &nz_steps, &mut out_refs)?;
+        }
         let mut first = true;
+        let mut nz_i = 0usize;
         for (sh, dsts) in &by_sh {
             let k_m = format!("tr_{tag}_{sh}");
             let build = || {
@@ -1588,39 +2234,56 @@ impl<'a> Eng<'a> {
                 }
                 m
             };
-            let (s0, s1) = tmp.split_at_mut(1);
-            self.rot(x, *sh, &mut s0[0])?;
+            let src_ct = if *sh == 0 {
+                x
+            } else {
+                let s = &rot_bufs[nz_i];
+                nz_i += 1;
+                s
+            };
             if first {
-                self.mult_pt_c(&k_m, &s0[0], out, false, build)?;
+                self.mult_pt_c(&k_m, src_ct, out, false, build)?;
                 first = false;
             } else {
-                self.mult_pt_c(&k_m, &s0[0], &mut s1[0], false, build)?;
-                self.add_in(out, &s1[0])?;
+                self.mult_pt_c(&k_m, src_ct, &mut scratch[0], false, build)?;
+                self.add_in(out, &scratch[0])?;
             }
         }
         self.rescale(out)?;
         Ok(())
     }
 
-    /// Batched encrypted RoPE in R_init perm_Q layout (ONLY 2 k=8 rots + 8 k=1 fused cos/sin masks -> 24 layer-independent PtCache entries!).
-    /// Reused identically for BOTH Q and K (and K's result feeds BOTH CCMM QK^T and GV KV-cache export!).
-    fn enc_rope_perm(
-        &mut self, x_perm: &Ct<'a, W>, out_rope: &mut Ct<'a, W>,
-        t1: &mut [Ct<'a, W>], t8: &mut [Ct<'a, W>],
+    /// Joint hoisted k=16 RoPE for BOTH Q and K simultaneously (1 ModUp instead of 4 + k=2 fused cos/sin masks -> 2x fewer launches!).
+    fn enc_rope_perm_qk(
+        &mut self, q_perm: &Ct<'a, W>, k_perm: &Ct<'a, W>,
+        q_rope: &mut Ct<'a, W>, k_rope: &mut Ct<'a, W>,
+        t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
     ) -> Res<()> {
-        self.rot(x_perm, 128, &mut t8[0])?;
-        self.rot(x_perm, -128, &mut t8[1])?;
+        assert_eq!(q_perm.meta.level, k_perm.meta.level);
+        t16[0].meta = q_perm.meta; t16[0].buf.k = 16;
+        for b in 0..8usize {
+            self.copy_member(q_perm, b, &mut t16[0], b)?;
+            self.copy_member(k_perm, b, &mut t16[0], 8 + b)?;
+        }
+        {
+            let (s0, sr) = t16.split_at_mut(1);
+            let (s1, s2) = sr.split_at_mut(1);
+            self.rot_hoisted("rope", &s0[0], &[128, -128], &mut [&mut s1[0], &mut s2[0]])?;
+        }
         let cos_128 = self.pub_tbl.cos_128.clone();
         let sin_128 = self.pub_tbl.sin_128.clone();
         let r_of_ri = self.pub_tbl.r_of_r_init;
         for b in 0..8usize {
-            t1[0].meta = x_perm.meta; t1[0].buf.k = 1; self.copy_member(x_perm, b, &mut t1[0], 0)?;
-            t1[1].meta = t8[0].meta;  t1[1].buf.k = 1; self.copy_member(&t8[0], b, &mut t1[1], 0)?;
-            t1[2].meta = t8[1].meta;  t1[2].buf.k = 1; self.copy_member(&t8[1], b, &mut t1[2], 0)?;
+            t8[0].meta = t16[0].meta; t8[0].buf.k = 2;
+            t8[1].meta = t16[1].meta; t8[1].buf.k = 2;
+            t8[2].meta = t16[2].meta; t8[2].buf.k = 2;
+            self.copy_member(&t16[0], b, &mut t8[0], 0)?; self.copy_member(&t16[0], 8 + b, &mut t8[0], 1)?;
+            self.copy_member(&t16[1], b, &mut t8[1], 0)?; self.copy_member(&t16[1], 8 + b, &mut t8[1], 1)?;
+            self.copy_member(&t16[2], b, &mut t8[2], 0)?; self.copy_member(&t16[2], 8 + b, &mut t8[2], 1)?;
             let kc = format!("qk_rc_{b}");
             let ks1 = format!("qk_rs1_{b}");
             let ks2 = format!("qk_rs2_{b}");
-            let (s03, s3rest) = t1.split_at_mut(3);
+            let (s03, s3rest) = t8.split_at_mut(3);
             let (s3, s45) = s3rest.split_at_mut(1);
             let (s4, s5) = s45.split_at_mut(1);
             self.mult_pt_c(&kc, &s03[0], &mut s3[0], false, || {
@@ -1674,10 +2337,105 @@ impl<'a> Eng<'a> {
             self.add_in(&mut s3[0], &s4[0])?;
             self.add_in(&mut s3[0], &s5[0])?;
             self.rescale(&mut s3[0])?;
-            if b == 0 { out_rope.meta = s3[0].meta; out_rope.buf.k = 8; }
-            self.copy_member(&s3[0], 0, out_rope, b)?;
+            if b == 0 {
+                q_rope.meta = s3[0].meta; q_rope.buf.k = 8;
+                k_rope.meta = s3[0].meta; k_rope.buf.k = 8;
+            }
+            self.copy_member(&s3[0], 0, q_rope, b)?;
+            self.copy_member(&s3[0], 1, k_rope, b)?;
         }
         Ok(())
+    }
+
+    /// Batched k=3 Order-B Extract + 3-stage hoisted Transpose for Q_rope, K_rope, and V simultaneously!
+    /// Drops V's copy from top=14 -> top=13 on the fly (v_perm itself stays untouched at top=14 for L00 em)
+    /// and returns `v_nf_ratio = v_perm.meta.nf / q_perm.meta.nf` so V's CCMM scale stays exact to 1e-15!
+    #[allow(clippy::too_many_arguments)]
+    fn enc_extract_and_transpose_qkv(
+        &mut self, q_perm: &Ct<'a, W>, k_perm: &Ct<'a, W>, v_perm: &Ct<'a, W>,
+        q_16: &mut Ct<'a, W>, k_16: &mut Ct<'a, W>, v_16: &mut Ct<'a, W>,
+        t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
+    ) -> Res<f64> {
+        assert_eq!(q_perm.meta.level, k_perm.meta.level);
+        assert!(v_perm.top(self.ctx.shape)? >= q_perm.top(self.ctx.shape)?);
+        let v_nf_ratio = v_perm.meta.nf / q_perm.meta.nf;
+        // Step 1: Rotate each b=0..7 at k=3 by -32*bb ONCE -> t8[0..8] (ONLY 7 k=3 rots for Q+K+V!)
+        for b in 0..8usize {
+            t8[8].meta = q_perm.meta; t8[8].buf.k = 3;
+            self.copy_member(q_perm, b, &mut t8[8], 0)?;
+            self.copy_member(k_perm, b, &mut t8[8], 1)?;
+            self.copy_member(v_perm, b, &mut t8[8], 2)?;
+            let (s08, s8) = t8.split_at_mut(8);
+            if b == 0 {
+                self.copy(&s8[0], &mut s08[0])?;
+            } else {
+                let bb = brev(b, 3);
+                self.rot(&s8[0], -(32 * bb as i64), &mut s08[b])?;
+            }
+        }
+        // Step 2: For each ct=0..15, mask & sum at k=3 (1 rescale), then rot(+16*ct) at k=3 (15 k=3 rots!)
+        for ct in 0..16usize {
+            for b in 0..8usize {
+                let bb = brev(b, 3);
+                let km = format!("ob_m_{ct}_{b}");
+                let build = || {
+                    let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
+                    for ri in 0..16 {
+                        for j_idx in 0..8 {
+                            for l in 0..16 {
+                                let p = (2048 * ri + 256 * j_idx + 16 * ct + 32 * bb + l) % SLOTS;
+                                m[p] = Complex::new(1.0, 0.0);
+                            }
+                        }
+                    }
+                    m
+                };
+                let (s08, s8rest) = t8.split_at_mut(8);
+                let (s8, s9) = s8rest.split_at_mut(1);
+                if b == 0 {
+                    self.mult_pt_c(&km, &s08[0], &mut s8[0], false, build)?;
+                } else {
+                    self.mult_pt_c(&km, &s08[b], &mut s9[0], false, build)?;
+                    self.add_in(&mut s8[0], &s9[0])?;
+                }
+            }
+            self.rescale(&mut t8[8])?;
+            let (s09, s9) = t8.split_at_mut(9);
+            if ct == 0 {
+                self.copy(&s09[8], &mut s9[0])?;
+                t16[0].meta = s9[0].meta; t16[0].buf.k = 16;
+                t16[1].meta = s9[0].meta; t16[1].buf.k = 16;
+                t16[2].meta = s9[0].meta; t16[2].buf.k = 16;
+            } else {
+                self.rot(&s09[8], (16 * ct) as i64, &mut s9[0])?;
+            }
+            self.copy_member(&s9[0], 0, &mut t16[0], ct)?;
+            self.copy_member(&s9[0], 1, &mut t16[1], ct)?;
+            self.copy_member(&s9[0], 2, &mut t16[2], ct)?;
+        }
+        // Step 3: dup(-16) + 3-stage hoisted transpose on Q (t16[0]), K (t16[1]), V (t16[2])
+        let s1_src = self.pub_tbl.s1_src;
+        let s2_src = self.pub_tbl.s2_src;
+        let s3_src = self.pub_tbl.s3_src;
+        for which in 0..3usize {
+            if which > 0 {
+                let (s0, srest) = t16.split_at_mut(1);
+                self.copy(&srest[which - 1], &mut s0[0])?;
+            }
+            let (s0, srest) = t16.split_at_mut(1);
+            let (_, s3rest) = srest.split_at_mut(2);
+            let (s3, stmp) = s3rest.split_at_mut(1);
+            self.rot(&s0[0], -16, &mut s3[0])?;
+            self.add_in(&mut s0[0], &s3[0])?;
+            self.apply_transpose_stage(&s0[0], &mut s3[0], &s1_src, 0, false, "s1", stmp)?;
+            self.apply_transpose_stage(&s3[0], &mut s0[0], &s2_src, 0, false, "s2", stmp)?;
+            match which {
+                0 => self.apply_transpose_stage(&s0[0], q_16, &s3_src, OFFSET, false, "s3", stmp)?,
+                1 => self.apply_transpose_stage(&s0[0], k_16, &s3_src, OFFSET, false, "s3", stmp)?,
+                _ => self.apply_transpose_stage(&s0[0], v_16, &s3_src, OFFSET, false, "s3", stmp)?,
+            }
+        }
+        Ok(v_nf_ratio)
     }
 
     /// Order-B Extract (ONLY 7 k=1 rots -32*bb + 15 k=1 rots +16*ct = 22 ct-rots total, 10.5x fewer than Order A!)
@@ -1756,19 +2514,54 @@ impl<'a> Eng<'a> {
         Ok(())
     }
 
-    /// Run CCMM (16x16 batched!) + merge_monomial (16 -> 8) + 8-ct SinCBoot(rd=0)!
-    /// Returns exact analytical `c_gain` for `(m0 + m1)` and `conj(w_l)*(m0 - m1)`!
+    /// Run CCMM (16x16 batched!) + merge_monomial (16 -> 8) + batched 1 x k=8 SinCBoot(`sb_rd`: 0 for QKM, 3 for PVM)!
+    /// Uses Packed StC `[S2, S3, S4]` + Packed SinCBoot Stage 0 `[S0, S1]` (reuses `pstc.cf[3][0..2]` for `sb_rd=3`!).
+    #[allow(clippy::too_many_arguments)]
     fn enc_ccmm_and_sincboot(
         &mut self, a_16: &Ct<'a, W>, b_16: &Ct<'a, W>,
-        b_transposed: bool, fa: f64, fb: f64,
-        outs16: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
+        b_transposed: bool, fa: f64, fb: f64, sb_rd: u32,
+        outs16: &mut [Ct<'a, W>], sb_k8: &mut Ct<'a, W>, t16: &mut [Ct<'a, W>],
     ) -> Res<f64> {
-        // Copy operands into t16[0] (k=16) and t16[1] (k=16) so originals (e.g. V_16) stay intact
         self.copy(a_16, &mut t16[0])?;
         self.copy(b_16, &mut t16[1])?;
-        let spec_a = StcHigh { slots: SLOTS as u32, out_level: self.op_lv, factor: fa, skip_mask: 1, nf_ref: self.nf_ref };
-        let spec_b = StcHigh { slots: SLOTS as u32, out_level: self.op_lv, factor: fb, skip_mask: 1, nf_ref: self.nf_ref };
-        {
+        if self.packed_stc.is_some() {
+            let lv7 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 7)?;
+            let lv5 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 5)?;
+            let sf5 = self.ctx.scale.sf(5)?;
+            let q5 = self.ctx.chain.q[5] as f64;
+            for (idx, factor) in [(0usize, fa), (1usize, fb)] {
+                let ct = &mut t16[idx];
+                if ct.meta.deg == 2 { self.rescale(ct)?; }
+                assert!(ct.top(self.ctx.shape)? >= 7, "packed ccmm stc_high expects top >= 7, got {:?}", ct.top(self.ctx.shape));
+                ct.meta.level = lv7;
+                let nf_in = ct.meta.nf;
+                let k = ct.k();
+                // 1. S2 (top=7, ModDown) + S3 (top=7, FusedRescale -> top=5): pt_nf product = q6*q7 -> preserves exact nf_in!
+                {
+                    let pstc = self.packed_stc.as_ref().unwrap();
+                    let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
+                    pstc.cc[0].run(&mut cx, &mut ct.buf, k, self.ks_src)?;
+                    pstc.cc[1].run(&mut cx, &mut ct.buf, k, self.ks_src)?;
+                }
+                ct.meta = CtMeta::new(lv5, 1).with_nf(nf_in);
+                ct.meta.slots = SLOTS as u32;
+                // 2. Fold factor at top=5 -> top=4 (drop[5]=1, drops q[5]) so raw poly = S3(S2(v)) * factor * nf_ref!
+                let c_sc = factor * (self.nf_ref / nf_in) * (q5 / sf5);
+                self.mult_scalar_in(ct, Complex::new(c_sc, 0.0), true)?; // top=5 -> top=4!
+                assert_eq!(ct.top(self.ctx.shape)?, 4);
+                // 3. S4 (top=4, ModDown, pt_nf=q[4]*scale_dec, offset=+2) + single-prime rescale_one(top=4 -> top=3 = op_lv)!
+                {
+                    let pstc = self.packed_stc.as_ref().unwrap();
+                    let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
+                    pstc.cc[2].run(&mut cx, &mut ct.buf, k, self.ks_src)?;
+                }
+                self.ops.rescaler.rescale_one(&self.ctx, &self.ex.compute, &mut ct.buf, 4)?;
+                ct.meta = CtMeta::new(self.op_lv, 1).with_nf(self.nf_ref);
+                ct.meta.slots = SLOTS as u32;
+            }
+        } else {
+            let spec_a = StcHigh { slots: SLOTS as u32, out_level: self.op_lv, factor: fa, skip_mask: 1, nf_ref: self.nf_ref };
+            let spec_b = StcHigh { slots: SLOTS as u32, out_level: self.op_lv, factor: fb, skip_mask: 1, nf_ref: self.nf_ref };
             let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
             pc_gpu::bts::Staged::stc_high(&self.route, &mut cx, std::slice::from_mut(&mut t16[0]), &spec_a)?;
             pc_gpu::bts::Staged::stc_high(&self.route, &mut cx, std::slice::from_mut(&mut t16[1]), &spec_b)?;
@@ -1779,20 +2572,43 @@ impl<'a> Eng<'a> {
             pc_gpu::limbs::merge_monomial(&self.ctx, &mut self.ex, &self.mono, &mut e[2 * i], &o[0])?;
         }
         for i in 0..NBIG / 2 { outs16.swap(i, 2 * i); }
-        {
+        self.pack_k1_to_k(&outs16[..NBIG / 2], sb_k8)?;
+        if let Some(ref pstc) = self.packed_stc {
+            let (st_use, nf_sp, st_pair, c_u) = if sb_rd == 3 {
+                (self.st_cf[3].as_ref().unwrap(), self.nf_split_rd3, &pstc.cf[3][0..2], self.c_unit_rd3)
+            } else {
+                (&self.st_sb, self.nf_split, &pstc.sb[0..2], self.c_unit)
+            };
             let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
-            ccmm::sinc_boot(&mut cx, &self.route, &self.st_sb, &mut outs16[..NBIG / 2], self.nf_split)?;
+            let cts = std::slice::from_mut(sb_k8);
+            ccmm::enter_split(&mut cx, &self.route, cts, nf_sp)?;
+            let mut call = BtsCall::resume(StagedRef::StcFirst(&self.route), st_use.clone(), Phase::Split, CallOpts::default());
+            call.at_split(&mut cx, cts)?;
+            call.run_to(&mut cx, cts, Phase::Done)?;
+            cx.ops.realize(&self.ctx, cx.ex, &self.sh, cts)?;
+            let top0 = st_pair[0].top;
+            assert_eq!(cts[0].top(self.ctx.shape)?, top0);
+            let out_lv = pc_shadow::meta::level_from_top_limb(self.ctx.shape, (top0 - 2) as u32)?;
+            let k = cts[0].k();
+            let nf_out = cts[0].meta.nf * self.ctx.scale.sf(top0 as i32)? / ((self.ctx.chain.q[top0 - 1] as f64) * (self.ctx.chain.q[top0] as f64));
+            st_pair[0].run(&mut cx, &mut cts[0].buf, k, self.ks_src)?;
+            st_pair[1].run(&mut cx, &mut cts[0].buf, k, self.ks_src)?;
+            cts[0].meta = CtMeta::new(out_lv, 1).with_nf(nf_out);
+            cts[0].meta.slots = SLOTS as u32;
+            return Ok(2.0 * c_u * fa * fb);
+        } else {
+            let mut cx = BtsCx { ctx: &self.ctx, ex: &mut self.ex, sh: &self.sh, ks: &self.kplans, ops: &mut self.ops, work: &mut self.work };
+            ccmm::sinc_boot(&mut cx, &self.route, &self.st_sb, std::slice::from_mut(sb_k8), self.nf_split)?;
+            return Ok(2.0 * self.c_unit * fa * fb);
         }
-        // Exact analytical c_gain for (m0 + m1) / conj(w_l)*(m0 - m1) (2x the per-merged-slot scale!)
-        Ok(2.0 * self.c_unit * fa * fb)
     }
 
     /// Stage 4: 100% Encrypted Causal BOS-Anchored Softmax on all 32 GQA heads!
-    /// Input: `outs16[0..8]` (merged QKM at top=22).
+    /// Input: `sb_k8` (batched k=8 merged QKM at top=22).
     /// Output: `p_16` (`k=16` in exact `sinc_slot`, complex packed Re=h_even + i*Im=h_odd, dup l+16, top >= 7!).
     #[allow(clippy::too_many_arguments)]
     fn enc_softmax(
-        &mut self, outs16: &[Ct<'a, W>], calib: &LayerCalib,
+        &mut self, sb_k8: &Ct<'a, W>, calib: &LayerCalib,
         p_16: &mut Ct<'a, W>, e_16: &mut Ct<'a, W>, c_gain_qk: f64,
         t1: &mut [Ct<'a, W>], t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
     ) -> Res<()> {
@@ -1801,12 +2617,12 @@ impl<'a> Eng<'a> {
         let inv_cg_u = sc_u / c_gain_qk;
         let wt = self.pub_tbl.wt.clone();
 
-        // 1. Batched k=8 demerge of outs16[0..8] -> 16 real score cts S_real[0..16] (scaled by sc_u!) in e_16 (top=20)
+        // 1. Batched k=8 demerge of sb_k8 -> 16 real score cts S_real[0..16] (scaled by sc_u!) in e_16 (top=20)
         //    AND extract s_col0 from even raw ct=0!
         let inv_h_raw = 0.5 * inv_cg_u;
         let inv_h_snap = snap_pow_sqrt2(inv_h_raw);
         let inv_h = if (inv_h_raw / inv_h_snap - 1.0).abs() < 1e-9 { inv_h_snap } else { inv_h_raw };
-        self.pack_k1_to_k(&outs16[..8], &mut t8[0])?;
+        self.copy(sb_k8, &mut t8[0])?;
         {
             let (s0, s1rest) = t8.split_at_mut(1);
             let (s1, s2rest) = s1rest.split_at_mut(1);
@@ -2124,7 +2940,7 @@ impl<'a> Eng<'a> {
             let (s0, stmp) = t16.split_at_mut(1);
             self.eval_cheb_ps(&s0[0], -1.0, 1.0, &calib.sm_exp_c, e_16, stmp)?;
         }
-        // 4. Square sm_n_sq times (3 squarings -> ^8: top=13 -> 7; for eff_n_sq=4 on L00/L31, refresh safely at [0,0.5] after sq 1!)
+        // 4. Square sm_n_sq times (3 squarings -> ^8: top=13 -> 8; for eff_n_sq=4 on L00/L31, lift before 3rd square!)
         for sq_i in 0..calib.sm_n_sq {
             if calib.sm_n_sq >= 4 && sq_i == 2 {
                 // Values are exp(u)^4 in [0, 1.0]; scale by 0.5 -> [0, 0.5] before lift_slot (ZERO sin wrap!), then double back!
@@ -2249,6 +3065,11 @@ impl<'a> Eng<'a> {
             self.mult_scalar_in(&mut t1[5], Complex::new(1.0 / inv_lift_sc, 0.0), true)?;
             self.lift_slot(&mut t1[5], 0, 13)?;
         }
+        // Drop t1[5] to top=10 (1 level above e_16 @ top=8 -> inv_ev/inv_od land right at top=8!)
+        let lv10 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 10)?;
+        if e_16.top(self.ctx.shape)? <= 8 && t1[5].top(self.ctx.shape)? > 10 {
+            t1[5].meta.level = lv10;
+        }
         let inv_post_sc = y_scale_acc * if did_lift_inv { inv_lift_sc } else { 1.0 };
         // 8. Fuse repack P AND per-head `inv_post_sc / d_cap_h[h]` into mask (ZERO extra depth on e_16!):
         //    inv_even = inv_norm * (mask_l0_15 * inv_post_sc / d_cap_h[2*l])  (in t1[6], top=20!)
@@ -2300,24 +3121,24 @@ impl<'a> Eng<'a> {
             self.rot(p_16, -16, &mut s5[0])?;
             self.add_in(p_16, &s5[0])?;
         }
-        println!("    [sm-lv] e_16=({},{:?}) inv_ev=({},{:?}) p_16=({},{:?})",
-                 e_16.meta.level, e_16.top(self.ctx.shape),
-                 t1[6].meta.level, t1[6].top(self.ctx.shape),
-                 p_16.meta.level, p_16.top(self.ctx.shape));
         Ok(())
     }
 
     /// Batched Demerge PVM[0..8] + Reverse 3-stage Transpose + Order-B-Dual Recombine (ONLY 15+7 = 22 k=1 rots!).
-    /// Reuses the EXACT SAME 128 `ob_m_{ct}_{b}` PtCache entries as `enc_extract_and_transpose`!
+    /// Drops sb_k8 from top=22 -> top=11 (zero cost!) so all 5 stages + fdft_o run at 2x fewer limbs (11 -> 4 -> 3)!
     fn enc_demerge_and_recombine_pv(
-        &mut self, outs16: &[Ct<'a, W>], c_gain_pv: f64, pv_perm: &mut Ct<'a, W>,
+        &mut self, sb_k8: &Ct<'a, W>, c_gain_pv: f64, pv_perm: &mut Ct<'a, W>,
         t1: &mut [Ct<'a, W>], t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
     ) -> Res<()> {
         let inv_cg_raw = 1.0 / c_gain_pv;
         let inv_cg_snap = snap_pow_sqrt2(inv_cg_raw);
         let inv_cg = if (inv_cg_raw / inv_cg_snap - 1.0).abs() < 1e-9 { inv_cg_snap } else { inv_cg_raw };
         let wt = self.pub_tbl.wt.clone();
-        self.pack_k1_to_k(&outs16[..8], &mut t8[0])?;
+        self.copy(sb_k8, &mut t8[0])?;
+        let lv11 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 11)?;
+        if t8[0].top(self.ctx.shape)? > 11 {
+            t8[0].meta.level = lv11;
+        }
         {
             let (s0, s1rest) = t8.split_at_mut(1);
             let (s1, s2rest) = s1rest.split_at_mut(1);
@@ -2366,20 +3187,31 @@ impl<'a> Eng<'a> {
             self.apply_transpose_stage(&s1[0], &mut s0[0], &s2_inv, 0, false, "r2", stmp)?;
             self.apply_transpose_stage(&s0[0], &mut s1[0], &s1_inv, 0, false, "r1", stmp)?;
         }
-        // Order-B-Dual recombine 16 cts (t16[1]) -> 8 cts (pv_perm, R_init order):
-        //   Step 1: Rotate each ct=0..15 by -16*ct ONCE -> t1[0..16] (ONLY 15 k=1 rots!)
-        for ct in 0..16usize {
-            t1[16].meta = t16[1].meta;
-            t1[16].buf.k = 1;
-            self.copy_member(&t16[1], ct, &mut t1[16], 0)?;
-            let (s016, s16) = t1.split_at_mut(16);
-            if ct == 0 {
-                self.copy(&s16[0], &mut s016[0])?;
-            } else {
-                self.rot(&s16[0], -(16 * ct as i64), &mut s016[ct])?;
+        // Order-B-Dual Radix-4 recombine 16 cts (t16[1]) -> 8 cts (pv_perm, R_init order):
+        //   Step 1: Radix-4 rotate ct=0..15 by -16*ct in ONLY 6 k=4 rots (vs 15 k=1!) -> t1[0..16]
+        for lo in 1..4usize {
+            t8[0].meta = t16[1].meta; t8[0].buf.k = 4;
+            for hi in 0..4usize { self.copy_member(&t16[1], 4 * hi + lo, &mut t8[0], hi)?; }
+            {
+                let (s0, s1) = t8.split_at_mut(1);
+                self.rot(&s0[0], -(16 * lo as i64), &mut s1[0])?;
             }
+            for hi in 0..4usize { self.copy_member(&t8[1], hi, &mut t16[1], 4 * hi + lo)?; }
         }
-        //   Step 2: For each b=0..7, mask & sum across ct=0..15 (1 rescale), then rot(+32*bb) (7 k=1 rots!)
+        for hi in 1..4usize {
+            t8[0].meta = t16[1].meta; t8[0].buf.k = 4;
+            for lo in 0..4usize { self.copy_member(&t16[1], 4 * hi + lo, &mut t8[0], lo)?; }
+            {
+                let (s0, s1) = t8.split_at_mut(1);
+                self.rot(&s0[0], -(64 * hi as i64), &mut s1[0])?;
+            }
+            for lo in 0..4usize { self.copy_member(&t8[1], lo, &mut t16[1], 4 * hi + lo)?; }
+        }
+        for ct in 0..16usize {
+            t1[ct].meta = t16[1].meta; t1[ct].buf.k = 1;
+            self.copy_member(&t16[1], ct, &mut t1[ct], 0)?;
+        }
+        //   Step 2: For each b=0..7, mask & sum across ct=0..15 (1 rescale) -> pv_perm, then Radix-4 +32*bb in 1 k=4 + 3 k=2 rots!
         for b in 0..8usize {
             let bb = brev(b, 3);
             for ct in 0..16usize {
@@ -2406,15 +3238,29 @@ impl<'a> Eng<'a> {
                 }
             }
             self.rescale(&mut t1[16])?;
-            let (s017, s17) = t1.split_at_mut(17);
             if b == 0 {
-                self.copy(&s017[16], &mut s17[0])?;
-                pv_perm.meta = s17[0].meta;
+                pv_perm.meta = t1[16].meta;
                 pv_perm.buf.k = 8;
-            } else {
-                self.rot(&s017[16], (32 * bb) as i64, &mut s17[0])?;
             }
-            self.copy_member(&s17[0], 0, pv_perm, b)?;
+            self.copy_member(&t1[16], 0, pv_perm, b)?;
+        }
+        let odd_bs: Vec<usize> = (0..8).filter(|&b| (brev(b, 3) & 1) == 1).collect();
+        t8[0].meta = pv_perm.meta; t8[0].buf.k = 4;
+        for (i, &b) in odd_bs.iter().enumerate() { self.copy_member(pv_perm, b, &mut t8[0], i)?; }
+        {
+            let (s0, s1) = t8.split_at_mut(1);
+            self.rot(&s0[0], 32, &mut s1[0])?;
+        }
+        for (i, &b) in odd_bs.iter().enumerate() { self.copy_member(&t8[1], i, pv_perm, b)?; }
+        for hi in 1..4usize {
+            let hi_bs: Vec<usize> = (0..8).filter(|&b| (brev(b, 3) >> 1) == hi).collect();
+            t8[0].meta = pv_perm.meta; t8[0].buf.k = 2;
+            for (i, &b) in hi_bs.iter().enumerate() { self.copy_member(pv_perm, b, &mut t8[0], i)?; }
+            {
+                let (s0, s1) = t8.split_at_mut(1);
+                self.rot(&s0[0], (64 * hi) as i64, &mut s1[0])?;
+            }
+            for (i, &b) in hi_bs.iter().enumerate() { self.copy_member(&t8[1], i, pv_perm, b)?; }
         }
         Ok(())
     }
@@ -2545,187 +3391,206 @@ impl<'a> Eng<'a> {
         Ok(())
     }
 
-    /// Stage 7: Batched k=16 100% Encrypted GV KV-cache export (16 K pages + 32 V pages matching `gv_tables.py` bit-for-bit!).
-    /// Reads `k_rope` (RoPE already applied!) and `v_perm` directly in `R_init` order — ZERO duplicate `inv_16dft_unpack` or `RoPE`!
+    /// Stage 7: Joint k=16 100% Encrypted GV KV-cache export (16 K pages + 32 V pages matching `gv_tables.py` bit-for-bit!).
+    /// Packs `[k_rope (0..7), v_perm (8..15, dropped to top=13)]` into ONE k=16 Ct through Step 1..Phase B,
+    /// folds `-1024` BEFORE `gv3a` (2x fewer gv3a batches!), and fuses M3 `u=0/1` V rotations into k=6!
     #[allow(clippy::too_many_arguments)]
     fn enc_gv_export(
         &mut self, k_rope: &Ct<'a, W>, v_perm: &Ct<'a, W>, k_scale: f64, v_scale_in: f64, k_div: f64,
         gv_k: &mut [Ct<'a, W>], gv_v: &mut [Ct<'a, W>],
-        t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>], ke_rot: &mut [Ct<'a, W>], ko_rot: &mut [Ct<'a, W>],
+        t8: &mut [Ct<'a, W>], t16: &mut [Ct<'a, W>],
     ) -> Res<()> {
         let r_of_ri = self.pub_tbl.r_of_r_init;
         let v_target = 8192.0 * self.pub_tbl.ft_vgain;
+        let k_page_scale = (0.125 / k_div) / k_scale;
+        let v_scale_eff = v_scale_in * (v_perm.meta.nf / k_rope.meta.nf);
+        let v_page_scale = v_target / v_scale_eff;
         const RLO_SH: [i64; 4] = [0, 1984, 16256, 18240];
         const RHI_SH: [i64; 4] = [0, 7936, 3584, 11520];
+        assert!(v_perm.top(self.ctx.shape)? >= k_rope.top(self.ctx.shape)?);
 
-        for is_v in [false, true] {
-            let page_scale = if is_v { v_target / v_scale_in } else { (0.125 / k_div) / k_scale };
-            let src_ct = if is_v { v_perm } else { k_rope };
-            // Step 1: K_c = src + i * rot(src, +128) -> t8[4]
+        if (k_div - 1.0).abs() > 1e-9 {
+            assert!(k_rope.top(self.ctx.shape)? >= 14, "M3 joint k=16 GV export requires k_rope top >= 14 (use --qkv-rd 1)");
+        }
+        // Pack [k_rope (0..7), v_perm (8..15)] into ONE k=16 Ct in t16[0]!
+        t16[0].meta = k_rope.meta; t16[0].buf.k = 16;
+        for b in 0..8usize {
+            self.copy_member(k_rope, b, &mut t16[0], b)?;
+            self.copy_member(v_perm, b, &mut t16[0], 8 + b)?;
+        }
+        // Step 1 (k=16): K_c / V_c = src + i * rot(src, +128) -> t16[2]
+        {
+            let (s0, s1rest) = t16.split_at_mut(1);
+            let (s1, s2) = s1rest.split_at_mut(1);
+            self.rot(&s0[0], 128, &mut s1[0])?;
+            self.mult_i_in(&mut s1[0])?;
+            self.add(&s0[0], &s1[0], &mut s2[0])?;
+        }
+        // Step 2 (k=16): Compact l = 2*kvh -> h = kvh via ONE hoisted ModUp (`&[1..8]`) -> t16[0] (top=11)
+        {
+            let (s0, s1rest) = t16.split_at_mut(1);
+            let (_, s2rest) = s1rest.split_at_mut(1);
+            let (s2, s3rest) = s2rest.split_at_mut(1);
+            let (rot_b, s10) = s3rest.split_at_mut(7);
             {
-                let (s04, s4rest) = t8.split_at_mut(4);
-                let _ = s04;
-                let (s4, s5) = s4rest.split_at_mut(1);
-                self.rot(src_ct, 128, &mut s5[0])?;
-                self.mult_i_in(&mut s5[0])?;
-                self.add(src_ct, &s5[0], &mut s4[0])?;
+                let mut refs: Vec<&mut Ct<'a, W>> = rot_b.iter_mut().collect();
+                self.rot_hoisted("gv_kh", &s2[0], &[1, 2, 3, 4, 5, 6, 7], &mut refs)?;
             }
-            // Step 2: Compact l = 2*kvh -> h = kvh (7 rots on k=8) -> t8[5]
             for kvh in 0..8usize {
                 let km = format!("gv_kh_{kvh}");
-                let (s05, s5rest) = t8.split_at_mut(5);
-                let (s5, s67) = s5rest.split_at_mut(1);
-                let (s6, s7) = s67.split_at_mut(1);
-                self.rot(&s05[4], kvh as i64, &mut s6[0])?;
+                let src_r = if kvh == 0 { &s2[0] } else { &rot_b[kvh - 1] };
                 let build = || {
                     let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
                     for ri in 0..16 { for j_idx in 0..8 { for ct in 0..8 { m[2048 * ri + 256 * j_idx + 16 * ct + kvh] = Complex::new(1.0, 0.0); } } }
                     m
                 };
                 if kvh == 0 {
-                    self.mult_pt_c(&km, &s6[0], &mut s5[0], false, build)?;
+                    self.mult_pt_c(&km, src_r, &mut s0[0], false, build)?;
                 } else {
-                    self.mult_pt_c(&km, &s6[0], &mut s7[0], false, build)?;
-                    self.add_in(&mut s5[0], &s7[0])?;
+                    self.mult_pt_c(&km, src_r, &mut s10[0], false, build)?;
+                    self.add_in(&mut s0[0], &s10[0])?;
                 }
             }
-            self.rescale(&mut t8[5])?;
-            // Step 3 (GV1): Build K_even -> t8[6] and K_odd -> t8[7] (3 rots on k=8!)
+        }
+        self.rescale(&mut t16[0])?;
+        // Step 3 (GV1, k=16): Build even -> t16[1] and odd -> t16[2] via ONE hoisted ModUp (`&[768, 256, 1024]`) (top=10)!
+        {
+            let (s0, s1rest) = t16.split_at_mut(1);
+            let (s1, s2rest) = s1rest.split_at_mut(1);
+            let (s2, s3rest) = s2rest.split_at_mut(1);
+            let (s3, s4rest) = s3rest.split_at_mut(1);
+            let (s4, s5rest) = s4rest.split_at_mut(1);
+            let (s5, s6) = s5rest.split_at_mut(1);
+            self.rot_hoisted("gv1", &s0[0], &[768, 256, 1024], &mut [&mut s3[0], &mut s4[0], &mut s5[0]])?;
+            let build_m0 = || {
+                let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
+                for ri in 0..16 { for g2 in [0usize, 2] { for o in 0..128 { m[2048 * ri + 256 * g2 + o] = Complex::new(1.0, 0.0); } } }
+                m
+            };
+            let build_m1 = || {
+                let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
+                for ri in 0..16 { for g2 in [1usize, 3] { for o in 0..128 { m[2048 * ri + 256 * g2 + o] = Complex::new(1.0, 0.0); } } }
+                m
+            };
+            self.mult_pt_c("gv_m0", &s0[0], &mut s1[0], false, build_m0)?;
+            self.mult_pt_c("gv_m1", &s3[0], &mut s6[0], false, build_m1)?;
+            self.add_in(&mut s1[0], &s6[0])?;
+            self.rescale(&mut s1[0])?;
+            self.mult_pt_c("gv_m0", &s4[0], &mut s2[0], false, build_m0)?;
+            self.mult_pt_c("gv_m1", &s5[0], &mut s6[0], false, build_m1)?;
+            self.add_in(&mut s2[0], &s6[0])?;
+            self.rescale(&mut s2[0])?;
+        }
+        // Move even -> t16[0], odd -> t16[1], pre-rotate +16*ct (ct=1..7) at k=16 into t16[2..9] and t16[9..16]!
+        {
+            let (s0, s1rest) = t16.split_at_mut(1);
+            let (s1, s2rest) = s1rest.split_at_mut(1);
+            self.copy(&s1[0], &mut s0[0])?;
+            self.copy(&s2rest[0], &mut s1[0])?;
+        }
+        {
+            let (s02, s2rest) = t16.split_at_mut(2);
+            let (ke_r, s9rest) = s2rest.split_at_mut(7);
+            let (ko_r, _) = s9rest.split_at_mut(7);
             {
-                let (s06, s6rest) = t8.split_at_mut(6);
-                let (s6, s7rest) = s6rest.split_at_mut(1);
-                let (s7, s89) = s7rest.split_at_mut(1);
-                let (s8, s9) = s89.split_at_mut(1);
-                let build_m0 = || {
-                    let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
-                    for ri in 0..16 { for g2 in [0usize, 2] { for o in 0..128 { m[2048 * ri + 256 * g2 + o] = Complex::new(1.0, 0.0); } } }
-                    m
-                };
-                let build_m1 = || {
-                    let mut m = vec![Complex::new(0.0, 0.0); SLOTS];
-                    for ri in 0..16 { for g2 in [1usize, 3] { for o in 0..128 { m[2048 * ri + 256 * g2 + o] = Complex::new(1.0, 0.0); } } }
-                    m
-                };
-                self.mult_pt_c("gv_m0", &s06[5], &mut s6[0], false, build_m0)?;
-                self.rot(&s06[5], 768, &mut s8[0])?;
-                self.mult_pt_c("gv_m1", &s8[0], &mut s9[0], false, build_m1)?;
-                self.add_in(&mut s6[0], &s9[0])?;
-                self.rescale(&mut s6[0])?;
-                self.rot(&s06[5], 256, &mut s8[0])?;
-                self.mult_pt_c("gv_m0", &s8[0], &mut s7[0], false, build_m0)?;
-                self.rot(&s06[5], 1024, &mut s8[0])?;
-                self.mult_pt_c("gv_m1", &s8[0], &mut s9[0], false, build_m1)?;
-                self.add_in(&mut s7[0], &s9[0])?;
-                self.rescale(&mut s7[0])?;
+                let mut re: Vec<&mut Ct<'a, W>> = ke_r.iter_mut().collect();
+                self.rot_hoisted("gv_krot", &s02[0], &[16, 32, 48, 64, 80, 96, 112], &mut re)?;
             }
-            // Pre-rotate K_even (t8[6]) and K_odd (t8[7]) by +16*ct (ct=1..7) ONCE (14 rots total)!
-            for ct in 1..8usize {
-                self.rot(&t8[6], (16 * ct) as i64, &mut ke_rot[ct - 1])?;
-                self.rot(&t8[7], (16 * ct) as i64, &mut ko_rot[ct - 1])?;
+            {
+                let mut ro: Vec<&mut Ct<'a, W>> = ko_r.iter_mut().collect();
+                self.rot_hoisted("gv_krot", &s02[1], &[16, 32, 48, 64, 80, 96, 112], &mut ro)?;
             }
-            // Phase A: GV2 + GV3a (2 m_idx/step in k=16) + early b-fold k=8 -> k=4 (-1024), collecting into t16[0..4]!
-            for p in 0..8usize {
-                for sub in 0..2usize {
-                    let m_idx = 2 * p + sub;
-                    let dst_t8 = 8 + sub;
-                    let mut first_m = true;
-                    for ct in 0..8usize {
-                        let mut has_e = false; let mut has_o = false;
+        }
+        // Phase A1 (k=16): GV2 mask-sum + early -1024 b-fold BEFORE gv3a -> t8[m_idx] (k=8: [K(bh=0..3), V(bh=0..3)], top=8)!
+        for m_idx in 0..16usize {
+            let mut first_m = true;
+            for ct in 0..8usize {
+                let mut has_e = false; let mut has_o = false;
+                for ri in 0..16 {
+                    let rm = (r_of_ri[ri] + m_idx) % 16;
+                    if rm / 2 == ct { if rm % 2 == 0 { has_e = true; } else { has_o = true; } }
+                }
+                if has_e {
+                    let km = format!("gvri_me_{m_idx}_{ct}");
+                    let (s0_16, s16rest) = t16.split_at_mut(16);
+                    let (s16, s17) = s16rest.split_at_mut(1);
+                    let src_e = if ct == 0 { &s0_16[0] } else { &s0_16[1 + ct] };
+                    let build = || {
+                        let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
                         for ri in 0..16 {
                             let rm = (r_of_ri[ri] + m_idx) % 16;
-                            if rm / 2 == ct { if rm % 2 == 0 { has_e = true; } else { has_o = true; } }
+                            if rm / 2 == ct && rm % 2 == 0 {
+                                for g2 in 0..4 { for h in 0..8 { v[2048 * ri + 256 * g2 + h] = Complex::new(1.0, 0.0); } }
+                            }
                         }
-                        if has_e {
-                            let km = format!("gvri_me_{m_idx}_{ct}");
-                            let (s08, s8rest) = t8.split_at_mut(8);
-                            let (s89, s10) = s8rest.split_at_mut(2);
-                            let src_e = if ct == 0 { &s08[6] } else { &ke_rot[ct - 1] };
-                            let build = || {
-                                let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                                for ri in 0..16 {
-                                    let rm = (r_of_ri[ri] + m_idx) % 16;
-                                    if rm / 2 == ct && rm % 2 == 0 {
-                                        for g2 in 0..4 { for h in 0..8 { v[2048 * ri + 256 * g2 + h] = Complex::new(1.0, 0.0); } }
-                                    }
-                                }
-                                v
-                            };
-                            if first_m { self.mult_pt_c(&km, src_e, &mut s89[sub], false, build)?; first_m = false; }
-                            else { self.mult_pt_c(&km, src_e, &mut s10[0], false, build)?; self.add_in(&mut s89[sub], &s10[0])?; }
+                        v
+                    };
+                    if first_m { self.mult_pt_c(&km, src_e, &mut s16[0], false, build)?; first_m = false; }
+                    else { self.mult_pt_c(&km, src_e, &mut s17[0], false, build)?; self.add_in(&mut s16[0], &s17[0])?; }
+                }
+                if has_o {
+                    let km = format!("gvri_mo_{m_idx}_{ct}");
+                    let (s0_16, s16rest) = t16.split_at_mut(16);
+                    let (s16, s17) = s16rest.split_at_mut(1);
+                    let src_o = if ct == 0 { &s0_16[1] } else { &s0_16[8 + ct] };
+                    let build = || {
+                        let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                        for ri in 0..16 {
+                            let rm = (r_of_ri[ri] + m_idx) % 16;
+                            if rm / 2 == ct && rm % 2 == 1 {
+                                for g2 in 0..4 { for h in 0..8 { v[2048 * ri + 256 * g2 + h] = Complex::new(1.0, 0.0); } }
+                            }
                         }
-                        if has_o {
-                            let km = format!("gvri_mo_{m_idx}_{ct}");
-                            let (s08, s8rest) = t8.split_at_mut(8);
-                            let (s89, s10) = s8rest.split_at_mut(2);
-                            let src_o = if ct == 0 { &s08[7] } else { &ko_rot[ct - 1] };
-                            let build = || {
-                                let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                                for ri in 0..16 {
-                                    let rm = (r_of_ri[ri] + m_idx) % 16;
-                                    if rm / 2 == ct && rm % 2 == 1 {
-                                        for g2 in 0..4 { for h in 0..8 { v[2048 * ri + 256 * g2 + h] = Complex::new(1.0, 0.0); } }
-                                    }
-                                }
-                                v
-                            };
-                            if first_m { self.mult_pt_c(&km, src_o, &mut s89[sub], false, build)?; first_m = false; }
-                            else { self.mult_pt_c(&km, src_o, &mut s10[0], false, build)?; self.add_in(&mut s89[sub], &s10[0])?; }
-                        }
-                    }
-                    self.rescale(&mut t8[dst_t8])?;
-                }
-                // Pack m0 (t8[8]) + m1 (t8[9]) -> t16[8] (k=16), run GV3a -> t16[9] (k=16)
-                t16[8].meta = t8[8].meta; t16[8].buf.k = 16;
-                for b in 0..8 { self.copy_member(&t8[8], b, &mut t16[8], b)?; }
-                for b in 0..8 { self.copy_member(&t8[9], b, &mut t16[8], 8 + b)?; }
-                {
-                    let (_, s8rest) = t16.split_at_mut(8);
-                    let (s8, s9rest) = s8rest.split_at_mut(1);
-                    let (s9, s10) = s9rest.split_at_mut(1);
-                    self.copy(&s8[0], &mut s9[0])?;
-                    for sh in [240i64, 480, 720] {
-                        self.rot(&s8[0], sh, &mut s10[0])?;
-                        self.add_in(&mut s9[0], &s10[0])?;
-                    }
-                }
-                // Early b-fold k=8 -> k=4 (-1024) on m0 and m1 together in ONE k=8 rot!
-                t8[10].meta = t16[9].meta; t8[10].buf.k = 8;
-                t8[11].meta = t16[9].meta; t8[11].buf.k = 8;
-                for sub in 0..2usize {
-                    for bh in 0..4usize {
-                        self.copy_member(&t16[9], 8 * sub + 2 * bh, &mut t8[10], 4 * sub + bh)?;
-                        self.copy_member(&t16[9], 8 * sub + 2 * bh + 1, &mut t8[11], 4 * sub + bh)?;
-                    }
-                }
-                {
-                    let (_, s10rest) = t8.split_at_mut(10);
-                    let (s10, s11rest) = s10rest.split_at_mut(1);
-                    let (s11, s12) = s11rest.split_at_mut(1);
-                    self.rot(&s11[0], -1024, &mut s12[0])?;
-                    self.add_in(&mut s10[0], &s12[0])?;
-                }
-                let q = p / 2;
-                let half = p % 2;
-                if half == 0 {
-                    t16[q].meta = t8[10].meta;
-                    t16[q].buf.k = 16;
-                }
-                for j in 0..8usize {
-                    self.copy_member(&t8[10], j, &mut t16[q], 8 * half + j)?;
+                        v
+                    };
+                    if first_m { self.mult_pt_c(&km, src_o, &mut s16[0], false, build)?; first_m = false; }
+                    else { self.mult_pt_c(&km, src_o, &mut s17[0], false, build)?; self.add_in(&mut s16[0], &s17[0])?; }
                 }
             }
-            // Phase B: Batched GV3b (4 m_idx/step in k=16 -> HALF the rots!) + b-fold k=4 -> k=2 (-2048), collecting into t16[4..6]!
-            for q in 0..4usize {
+            self.rescale(&mut t16[16])?;
+            // Early -1024 b-fold: K(even 0,2,4,6 + odd 1,3,5,7) and V(even 8,10,12,14 + odd 9,11,13,15) in ONE k=8 rot!
+            t8[m_idx].meta = t16[16].meta; t8[m_idx].buf.k = 8;
+            t8[16].meta = t16[16].meta; t8[16].buf.k = 8;
+            for bh in 0..4usize {
+                self.copy_member(&t16[16], 2 * bh, &mut t8[m_idx], bh)?;
+                self.copy_member(&t16[16], 2 * bh + 1, &mut t8[16], bh)?;
+                self.copy_member(&t16[16], 8 + 2 * bh, &mut t8[m_idx], 4 + bh)?;
+                self.copy_member(&t16[16], 8 + 2 * bh + 1, &mut t8[16], 4 + bh)?;
+            }
+            let (s0_16, s16rest) = t8.split_at_mut(16);
+            let (s16, s17) = s16rest.split_at_mut(1);
+            self.rot(&s16[0], -1024, &mut s17[0])?;
+            self.add_in(&mut s0_16[m_idx], &s17[0])?;
+        }
+        // Phase A2 (k=16): Hoisted GV3a on ALL 16 m_idx x {K,V} in ONLY 8 k=16 batches (2x fewer gv3a!) -> t16[0..8]!
+        for p in 0..8usize {
+            t16[8].meta = t8[2 * p].meta; t16[8].buf.k = 16;
+            for j in 0..8usize {
+                self.copy_member(&t8[2 * p], j, &mut t16[8], j)?;
+                self.copy_member(&t8[2 * p + 1], j, &mut t16[8], 8 + j)?;
+            }
+            let (s0_8, s8rest) = t16.split_at_mut(8);
+            let (s8, s9rest) = s8rest.split_at_mut(1);
+            let (s9, s10rest) = s9rest.split_at_mut(1);
+            let (s10, s11) = s10rest.split_at_mut(1);
+            self.copy(&s8[0], &mut s0_8[p])?;
+            self.rot_hoisted("gv3a", &s8[0], &[240, 480, 720], &mut [&mut s9[0], &mut s10[0], &mut s11[0]])?;
+            self.add_in(&mut s0_8[p], &s9[0])?;
+            self.add_in(&mut s0_8[p], &s10[0])?;
+            self.add_in(&mut s0_8[p], &s11[0])?;
+        }
+        // Phase B (k=16): Hoisted GV3b on t16[0..8] + -2048 b-fold -> K in t16[8..10], V in t16[10..12] (top=7)!
+        for p in 0..8usize {
+            {
+                let (s0_12, s12rest) = t16.split_at_mut(12);
+                let (s12, s13rest) = s12rest.split_at_mut(1);
+                let (s13, s14rest) = s13rest.split_at_mut(1);
+                let (s14, s15rest) = s14rest.split_at_mut(1);
+                let (s15, s16) = s15rest.split_at_mut(1);
+                self.rot_hoisted("gv_rlo", &s0_12[p], &RLO_SH[1..4], &mut [&mut s14[0], &mut s15[0], &mut s16[0]])?;
                 for rlo in 0..4usize {
                     let km = format!("gvri4_rlo_{rlo}");
-                    let (s08, s8rest) = t16.split_at_mut(8);
-                    let (s8, s910) = s8rest.split_at_mut(1);
-                    let (s9, s10) = s910.split_at_mut(1);
-                    if rlo == 0 {
-                        self.copy(&s08[q], &mut s9[0])?;
-                    } else {
-                        self.rot(&s08[q], RLO_SH[rlo], &mut s9[0])?;
-                    }
+                    let src_r = match rlo { 0 => &s0_12[p], 1 => &s14[0], 2 => &s15[0], _ => &s16[0] };
                     let build = || {
                         let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
                         for b2 in 0..2 { for b3 in 0..2 { for b0 in 0..2 { for g2 in 0..4 { for h in 0..8 {
@@ -2733,220 +3598,249 @@ impl<'a> Eng<'a> {
                         }}}}}
                         v
                     };
-                    if rlo == 0 { self.mult_pt_c(&km, &s9[0], &mut s8[0], false, build)?; }
-                    else { self.mult_pt_c(&km, &s9[0], &mut s10[0], false, build)?; self.add_in(&mut s8[0], &s10[0])?; }
-                }
-                self.rescale(&mut t16[8])?;
-                // Early b-fold k=4 -> k=2 (-2048) on all 4 m_idx in ONE k=8 rot!
-                t8[10].meta = t16[8].meta; t8[10].buf.k = 8;
-                t8[11].meta = t16[8].meta; t8[11].buf.k = 8;
-                for m_sub in 0..4usize {
-                    for b_hi in 0..2usize {
-                        self.copy_member(&t16[8], 4 * m_sub + 2 * b_hi, &mut t8[10], 2 * m_sub + b_hi)?;
-                        self.copy_member(&t16[8], 4 * m_sub + 2 * b_hi + 1, &mut t8[11], 2 * m_sub + b_hi)?;
-                    }
-                }
-                {
-                    let (_, s10rest) = t8.split_at_mut(10);
-                    let (s10, s11rest) = s10rest.split_at_mut(1);
-                    let (s11, s12) = s11rest.split_at_mut(1);
-                    self.rot(&s11[0], -2048, &mut s12[0])?;
-                    self.add_in(&mut s10[0], &s12[0])?;
-                }
-                let gq = 4 + q / 2;
-                let half = q % 2;
-                if half == 0 {
-                    t16[gq].meta = t8[10].meta;
-                    t16[gq].buf.k = 16;
-                }
-                for j in 0..8usize {
-                    self.copy_member(&t8[10], j, &mut t16[gq], 8 * half + j)?;
+                    if rlo == 0 { self.mult_pt_c(&km, src_r, &mut s12[0], false, build)?; }
+                    else { self.mult_pt_c(&km, src_r, &mut s13[0], false, build)?; self.add_in(&mut s12[0], &s13[0])?; }
                 }
             }
-            // Phase C: Batched GV3c (8 m_idx/step in k=16 -> QUARTER the rots!) -> t16[6..8]!
-            for q in 0..2usize {
-                let (s06, s6rest) = t16.split_at_mut(6);
-                let (s67, s8) = s6rest.split_at_mut(2);
-                self.copy(&s06[4 + q], &mut s67[q])?;
-                for rhi in 1..4usize {
-                    self.rot(&s06[4 + q], RHI_SH[rhi], &mut s8[0])?;
-                    self.add_in(&mut s67[q], &s8[0])?;
+            self.rescale(&mut t16[12])?;
+            // -2048 b-fold on [K(2p), V(2p), K(2p+1), V(2p+1)] (4 groups x 4 bh -> 4 groups x 2 b_hi) in ONE k=8 rot!
+            t8[0].meta = t16[12].meta; t8[0].buf.k = 8;
+            t8[1].meta = t16[12].meta; t8[1].buf.k = 8;
+            for grp in 0..4usize {
+                for b_hi in 0..2usize {
+                    self.copy_member(&t16[12], 4 * grp + 2 * b_hi, &mut t8[0], 2 * grp + b_hi)?;
+                    self.copy_member(&t16[12], 4 * grp + 2 * b_hi + 1, &mut t8[1], 2 * grp + b_hi)?;
                 }
-                let km4 = format!("gv_m4096_{:x}", page_scale.to_bits());
-                self.mult_pt_in_c(&km4, &mut s67[q], true, || {
+            }
+            {
+                let (s0, s1rest) = t8.split_at_mut(1);
+                let (s1, s2) = s1rest.split_at_mut(1);
+                self.rot(&s1[0], -2048, &mut s2[0])?;
+                self.add_in(&mut s0[0], &s2[0])?;
+            }
+            let half = p / 4;
+            let sub_p = p % 4;
+            if sub_p == 0 {
+                t16[8 + half].meta = t8[0].meta; t16[8 + half].buf.k = 16;
+                t16[10 + half].meta = t8[0].meta; t16[10 + half].buf.k = 16;
+            }
+            // Scatter K(2p), K(2p+1) -> t16[8+half] and V(2p), V(2p+1) -> t16[10+half]
+            self.copy_member(&t8[0], 0, &mut t16[8 + half], 4 * sub_p)?;
+            self.copy_member(&t8[0], 1, &mut t16[8 + half], 4 * sub_p + 1)?;
+            self.copy_member(&t8[0], 4, &mut t16[8 + half], 4 * sub_p + 2)?;
+            self.copy_member(&t8[0], 5, &mut t16[8 + half], 4 * sub_p + 3)?;
+            self.copy_member(&t8[0], 2, &mut t16[10 + half], 4 * sub_p)?;
+            self.copy_member(&t8[0], 3, &mut t16[10 + half], 4 * sub_p + 1)?;
+            self.copy_member(&t8[0], 6, &mut t16[10 + half], 4 * sub_p + 2)?;
+            self.copy_member(&t8[0], 7, &mut t16[10 + half], 4 * sub_p + 3)?;
+        }
+        // Phase C (k=16): Hoisted GV3c + gv_m4096 (K -> t16[0..2] with k_page_scale, V -> t16[2..4] with v_page_scale, top=6)!
+        for (base_in, base_out, psc) in [(8usize, 0usize, k_page_scale), (10usize, 2usize, v_page_scale)] {
+            let km4 = format!("gv_m4096_{:x}", psc.to_bits());
+            for q in 0..2usize {
+                let (s0_12, s12rest) = t16.split_at_mut(12);
+                let (s12, s13rest) = s12rest.split_at_mut(1);
+                let (s13, s14) = s13rest.split_at_mut(1);
+                let (s_out, s_in) = s0_12.split_at_mut(8);
+                self.copy(&s_in[base_in - 8 + q], &mut s_out[base_out + q])?;
+                self.rot_hoisted("gv_rhi", &s_in[base_in - 8 + q], &RHI_SH[1..4], &mut [&mut s12[0], &mut s13[0], &mut s14[0]])?;
+                self.add_in(&mut s_out[base_out + q], &s12[0])?;
+                self.add_in(&mut s_out[base_out + q], &s13[0])?;
+                self.add_in(&mut s_out[base_out + q], &s14[0])?;
+                self.mult_pt_in_c(&km4, &mut s_out[base_out + q], true, || {
                     let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                    for i in 0..4096 { v[i] = Complex::new(page_scale, 0.0); }
+                    for i in 0..4096 { v[i] = Complex::new(psc, 0.0); }
                     v
                 })?;
             }
-            // Phase D: Final b-fold (-4096) + dup g (-8) on ALL 16 m_idx pages in ONLY 2 k=16 rots -> t16[8]!
-            {
-                let (s08, s8rest) = t16.split_at_mut(8);
-                let (s8, s9rest) = s8rest.split_at_mut(1);
-                let (s9, s10) = s9rest.split_at_mut(1);
-                s8[0].meta = s08[6].meta; s8[0].buf.k = 16;
-                s9[0].meta = s08[6].meta; s9[0].buf.k = 16;
-                for m in 0..8usize {
-                    self.copy_member(&s08[6], 2 * m, &mut s8[0], m)?;
-                    self.copy_member(&s08[6], 2 * m + 1, &mut s9[0], m)?;
-                    self.copy_member(&s08[7], 2 * m, &mut s8[0], 8 + m)?;
-                    self.copy_member(&s08[7], 2 * m + 1, &mut s9[0], 8 + m)?;
-                }
-                self.rot(&s9[0], -4096, &mut s10[0])?;
-                self.add_in(&mut s8[0], &s10[0])?;
-                self.rot(&s8[0], -8, &mut s10[0])?;
-                self.add_in(&mut s8[0], &s10[0])?;
+        }
+        // Phase D (k=16): Final -4096 b-fold + -8 dup g -> K in t16[8], V in t16[9] (top=6, deg=1)!
+        for (base_in, dst_idx) in [(0usize, 8usize), (2usize, 9usize)] {
+            let (s0_8, s8rest) = t16.split_at_mut(8);
+            let (s_dst, s10rest) = s8rest.split_at_mut(2);
+            let (s10, s11) = s10rest.split_at_mut(1);
+            let d = dst_idx - 8;
+            s_dst[d].meta = s0_8[base_in].meta; s_dst[d].buf.k = 16;
+            s10[0].meta = s0_8[base_in].meta; s10[0].buf.k = 16;
+            for m in 0..8usize {
+                self.copy_member(&s0_8[base_in], 2 * m, &mut s_dst[d], m)?;
+                self.copy_member(&s0_8[base_in], 2 * m + 1, &mut s10[0], m)?;
+                self.copy_member(&s0_8[base_in + 1], 2 * m, &mut s_dst[d], 8 + m)?;
+                self.copy_member(&s0_8[base_in + 1], 2 * m + 1, &mut s10[0], 8 + m)?;
             }
-            if !is_v {
-                // K pages: c=0 direct copy, c=1..3 in 3 k=4 batched rots (-256*c)!
-                for a in 0..4usize {
-                    gv_k[a].meta = t16[8].meta; gv_k[a].buf.k = 1;
-                    self.copy_member(&t16[8], a, &mut gv_k[a], 0)?;
-                }
-                for c in 1..4usize {
-                    t8[0].meta = t16[8].meta; t8[0].buf.k = 4;
-                    for a in 0..4 { self.copy_member(&t16[8], 4 * c + a, &mut t8[0], a)?; }
-                    let (s0, s1) = t8.split_at_mut(1);
-                    self.rot(&s0[0], -(256 * c as i64), &mut s1[0])?;
-                    for a in 0..4 {
-                        gv_k[4 * c + a].meta = s1[0].meta; gv_k[4 * c + a].buf.k = 1;
-                        self.copy_member(&s1[0], a, &mut gv_k[4 * c + a], 0)?;
-                    }
-                }
-            } else {
-                // V pages: t16[8] = MV_0[0..15] (top=7, deg=1).
-                // First emit u=0 (gv_v[0..16], top=7, deg=1):
-                for s in 0..2usize {
-                    let idx0 = 8 * s;
-                    gv_v[idx0].meta = t16[8].meta; gv_v[idx0].buf.k = 1;
-                    self.copy_member(&t16[8], 8 * s, &mut gv_v[idx0], 0)?;
-                }
-                for c in 1..8usize {
-                    t8[0].meta = t16[8].meta; t8[0].buf.k = 2;
-                    self.copy_member(&t16[8], c, &mut t8[0], 0)?;
-                    self.copy_member(&t16[8], 8 + c, &mut t8[0], 1)?;
-                    let (s0, s1) = t8.split_at_mut(1);
-                    self.rot(&s0[0], -(64 * c as i64), &mut s1[0])?;
+            self.rot(&s10[0], -4096, &mut s11[0])?;
+            self.add_in(&mut s_dst[d], &s11[0])?;
+            self.rot(&s_dst[d], -8, &mut s11[0])?;
+            self.add_in(&mut s_dst[d], &s11[0])?;
+        }
+        // Final K shifts: c=0 direct copy, c=1..3 in 3 k=4 batched rots (-256*c)!
+        for a in 0..4usize {
+            gv_k[a].meta = t16[8].meta; gv_k[a].buf.k = 1;
+            self.copy_member(&t16[8], a, &mut gv_k[a], 0)?;
+        }
+        for c in 1..4usize {
+            t8[0].meta = t16[8].meta; t8[0].buf.k = 4;
+            for a in 0..4 { self.copy_member(&t16[8], 4 * c + a, &mut t8[0], a)?; }
+            let (s0, s1) = t8.split_at_mut(1);
+            self.rot(&s0[0], -(256 * c as i64), &mut s1[0])?;
+            for a in 0..4 {
+                gv_k[4 * c + a].meta = s1[0].meta; gv_k[4 * c + a].buf.k = 1;
+                self.copy_member(&s1[0], a, &mut gv_k[4 * c + a], 0)?;
+            }
+        }
+        // Final V shifts (t16[9] = MV_0[0..15] at top=6, deg=1):
+        // Build t16[10] = MV_0[(m + 15) % 16] for u=1!
+        {
+            let (_, s9rest) = t16.split_at_mut(9);
+            let (s9, s10rest) = s9rest.split_at_mut(1);
+            s10rest[0].meta = s9[0].meta; s10rest[0].buf.k = 16;
+            for m in 0..16usize {
+                let prev = (m + 15) % 16;
+                self.copy_member(&s9[0], prev, &mut s10rest[0], m)?;
+            }
+        }
+        if (k_div - 1.0).abs() > 1e-9 {
+            // M3 zero-lift deg=2 path: pre-rotate u=1 main (-16 -> t16[11]) & wrap (+48 -> t16[12]),
+            // then FUSE u=0 (k=2) + u=1 (k=4) into ONE k=6 rot(-(64*c)) per c=1..7!
+            let lv6 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 6)?;
+            let q6 = self.ctx.chain.q[6] as f64;
+            let hn_ratio = (1u64 << 19) as f64 / q6;
+            let ft_sf6_sq = self.ctx.scale.sf(5)? * q6;
+            let cur_nf = t16[9].meta.nf;
+            let nf_pt = ft_sf6_sq / cur_nf;
+            {
+                let (_, s9rest) = t16.split_at_mut(9);
+                let (s9, s10rest) = s9rest.split_at_mut(1);
+                let (s10, s11rest) = s10rest.split_at_mut(1);
+                let (s11, s12) = s11rest.split_at_mut(1);
+                self.rot(&s9[0], -16, &mut s11[0])?;
+                self.rot(&s10[0], 48, &mut s12[0])?;
+            }
+            for c in 0..8usize {
+                if c == 0 {
                     for s in 0..2usize {
-                        let idx = 8 * s + c;
-                        gv_v[idx].meta = s1[0].meta; gv_v[idx].buf.k = 1;
-                        self.copy_member(&s1[0], s, &mut gv_v[idx], 0)?;
+                        gv_v[8 * s].meta = t16[9].meta; gv_v[8 * s].buf.k = 1;
+                        self.copy_member(&t16[9], 8 * s, &mut gv_v[8 * s], 0)?;
                     }
-                }
-                // Build t16[9] = MV_0[(m + 15) % 16] for u=1:
-                {
-                    let (_, s8rest) = t16.split_at_mut(8);
-                    let (s8, s9rest) = s8rest.split_at_mut(1);
-                    s9rest[0].meta = s8[0].meta; s9rest[0].buf.k = 16;
-                    for m in 0..16usize {
-                        let prev = (m + 15) % 16;
-                        self.copy_member(&s8[0], prev, &mut s9rest[0], m)?;
-                    }
-                }
-                if (k_div - 1.0).abs() > 1e-9 {
-                    // M3 zero-lift deg=2 path for u=1 (gv_v[16..32]): rotate while deg=1 @ top=7, then drop to top=6
-                    // and multiply by shifted g123/g0 masks with hn_ratio & nf_pt = sf(5)*q[6]/sf(7) (NO rescale -> exact top=6, deg=2, nf=ft_sf6^2!).
-                    let lv6 = pc_shadow::meta::level_from_top_limb(self.ctx.shape, 6)?;
-                    let q6 = self.ctx.chain.q[6] as f64;
-                    let hn_ratio = (1u64 << 19) as f64 / q6;
-                    let ft_sf6_sq = self.ctx.scale.sf(5)? * q6;
-                    let cur_nf = t16[8].meta.nf;
-                    let nf_pt = ft_sf6_sq / cur_nf;
-                    for c in 0..8usize {
-                        t8[0].meta = t16[8].meta; t8[0].buf.k = 2;
-                        t8[1].meta = t16[9].meta; t8[1].buf.k = 2;
-                        self.copy_member(&t16[8], c, &mut t8[0], 0)?;
-                        self.copy_member(&t16[8], 8 + c, &mut t8[0], 1)?;
-                        self.copy_member(&t16[9], c, &mut t8[1], 0)?;
-                        self.copy_member(&t16[9], 8 + c, &mut t8[1], 1)?;
-                        if c == 0 {
-                            let (s02, s2rest) = t8.split_at_mut(2);
-                            let (s2, s3) = s2rest.split_at_mut(1);
-                            self.rot(&s02[0], -16, &mut s2[0])?;
-                            self.rot(&s02[1], 48, &mut s3[0])?;
-                        } else {
-                            let (s02, s2rest) = t8.split_at_mut(2);
-                            let (s2, s3rest) = s2rest.split_at_mut(1);
-                            let (s3, s4rest) = s3rest.split_at_mut(1);
-                            let (s4, s5) = s4rest.split_at_mut(1);
-                            self.rot(&s02[0], -(64 * c as i64), &mut s4[0])?;
-                            self.rot(&s4[0], -16, &mut s2[0])?;
-                            self.rot(&s02[1], -(64 * c as i64), &mut s5[0])?;
-                            self.rot(&s5[0], 48, &mut s3[0])?;
-                        }
-                        t8[2].meta.level = lv6;
-                        t8[3].meta.level = lv6;
-                        let k1 = format!("m3_g123_{c}_{:x}", nf_pt.to_bits());
-                        let k0 = format!("m3_g0_{c}_{:x}", nf_pt.to_bits());
-                        let pt1 = self.get_pt_nf(&k1, lv6, nf_pt, || {
-                            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                            for j in 0..SEQ { let t = (j + c) % 512; for g in 2..8 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(hn_ratio, 0.0); } } }
-                            v
-                        })?;
-                        let pt0 = self.get_pt_nf(&k0, lv6, nf_pt, || {
-                            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                            for j in 0..SEQ { let t = (j + c) % 512; for g in 0..2 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(hn_ratio, 0.0); } } }
-                            v
-                        })?;
-                        {
-                            let (_, s2rest) = t8.split_at_mut(2);
-                            let (s2, s3rest) = s2rest.split_at_mut(1);
-                            let (s3, s4rest) = s3rest.split_at_mut(1);
-                            let (s4, s5) = s4rest.split_at_mut(1);
-                            s4[0].buf.k = 2; s5[0].buf.k = 2;
-                            self.ops.mult_pt(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(&mut s4[0]), &[&s2[0]], &[pt1])?;
-                            self.ops.mult_pt(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(&mut s5[0]), &[&s3[0]], &[pt0])?;
-                            self.add_in(&mut s4[0], &s5[0])?;
-                        }
-                        assert_eq!(t8[4].top(self.ctx.shape)?, 6);
-                        assert!((t8[4].meta.nf / ft_sf6_sq - 1.0).abs() < 1e-6);
-                        for s in 0..2usize {
-                            let idx = 16 + 8 * s + c;
-                            gv_v[idx].meta = t8[4].meta; gv_v[idx].buf.k = 1;
-                            self.copy_member(&t8[4], s, &mut gv_v[idx], 0)?;
-                        }
-                    }
+                    t8[2].meta = t16[11].meta; t8[2].buf.k = 2;
+                    t8[3].meta = t16[12].meta; t8[3].buf.k = 2;
+                    self.copy_member(&t16[11], 0, &mut t8[2], 0)?;
+                    self.copy_member(&t16[11], 8, &mut t8[2], 1)?;
+                    self.copy_member(&t16[12], 0, &mut t8[3], 0)?;
+                    self.copy_member(&t16[12], 8, &mut t8[3], 1)?;
                 } else {
-                    // M1/M2 standard path (deg=1, top=5)
+                    t8[0].meta = t16[9].meta; t8[0].buf.k = 6;
+                    self.copy_member(&t16[9], c, &mut t8[0], 0)?;
+                    self.copy_member(&t16[9], 8 + c, &mut t8[0], 1)?;
+                    self.copy_member(&t16[11], c, &mut t8[0], 2)?;
+                    self.copy_member(&t16[11], 8 + c, &mut t8[0], 3)?;
+                    self.copy_member(&t16[12], c, &mut t8[0], 4)?;
+                    self.copy_member(&t16[12], 8 + c, &mut t8[0], 5)?;
                     {
-                        let (_, s8rest) = t16.split_at_mut(8);
-                        let (s8, s9rest) = s8rest.split_at_mut(1);
-                        let (s9, s10rest) = s9rest.split_at_mut(1);
-                        let (s10, s11rest) = s10rest.split_at_mut(1);
-                        let (s11, s12rest) = s11rest.split_at_mut(1);
-                        let (s12, s13) = s12rest.split_at_mut(1);
-                        self.rot(&s8[0], -16, &mut s10[0])?;
-                        self.rot(&s9[0], 48, &mut s11[0])?;
-                        self.mult_pt_c("gv_g123", &s10[0], &mut s12[0], false, || {
-                            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                            for t in 0..128 { for g in 2..8 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(1.0, 0.0); } } }
-                            v
-                        })?;
-                        self.mult_pt_c("gv_g0", &s11[0], &mut s13[0], false, || {
-                            let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
-                            for t in 0..128 { for g in 0..2 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(1.0, 0.0); } } }
-                            v
-                        })?;
-                        self.add_in(&mut s12[0], &s13[0])?;
-                        self.rescale(&mut s12[0])?;
-                    }
-                    for s in 0..2usize {
-                        let idx0 = 16 + 8 * s;
-                        gv_v[idx0].meta = t16[12].meta; gv_v[idx0].buf.k = 1;
-                        self.copy_member(&t16[12], 8 * s, &mut gv_v[idx0], 0)?;
-                    }
-                    for c in 1..8usize {
-                        t8[0].meta = t16[12].meta; t8[0].buf.k = 2;
-                        self.copy_member(&t16[12], c, &mut t8[0], 0)?;
-                        self.copy_member(&t16[12], 8 + c, &mut t8[0], 1)?;
                         let (s0, s1) = t8.split_at_mut(1);
                         self.rot(&s0[0], -(64 * c as i64), &mut s1[0])?;
-                        for s in 0..2usize {
-                            let idx = 16 + 8 * s + c;
-                            gv_v[idx].meta = s1[0].meta; gv_v[idx].buf.k = 1;
-                            self.copy_member(&s1[0], s, &mut gv_v[idx], 0)?;
-                        }
                     }
+                    for s in 0..2usize {
+                        let idx = 8 * s + c;
+                        gv_v[idx].meta = t8[1].meta; gv_v[idx].buf.k = 1;
+                        self.copy_member(&t8[1], s, &mut gv_v[idx], 0)?;
+                    }
+                    t8[2].meta = t8[1].meta; t8[2].buf.k = 2;
+                    t8[3].meta = t8[1].meta; t8[3].buf.k = 2;
+                    let (s02, s2rest) = t8.split_at_mut(2);
+                    let (s2, s3) = s2rest.split_at_mut(1);
+                    self.copy_member(&s02[1], 2, &mut s2[0], 0)?;
+                    self.copy_member(&s02[1], 3, &mut s2[0], 1)?;
+                    self.copy_member(&s02[1], 4, &mut s3[0], 0)?;
+                    self.copy_member(&s02[1], 5, &mut s3[0], 1)?;
+                }
+                t8[2].meta.level = lv6;
+                t8[3].meta.level = lv6;
+                let k1 = format!("m3_g123_{c}_{:x}", nf_pt.to_bits());
+                let k0 = format!("m3_g0_{c}_{:x}", nf_pt.to_bits());
+                let pt1 = self.get_pt_nf(&k1, lv6, nf_pt, || {
+                    let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                    for j in 0..SEQ { let t = (j + c) % 512; for g in 2..8 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(hn_ratio, 0.0); } } }
+                    v
+                })?;
+                let pt0 = self.get_pt_nf(&k0, lv6, nf_pt, || {
+                    let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                    for j in 0..SEQ { let t = (j + c) % 512; for g in 0..2 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(hn_ratio, 0.0); } } }
+                    v
+                })?;
+                {
+                    let (_, s2rest) = t8.split_at_mut(2);
+                    let (s2, s3rest) = s2rest.split_at_mut(1);
+                    let (s3, s4rest) = s3rest.split_at_mut(1);
+                    let (s4, s5) = s4rest.split_at_mut(1);
+                    s4[0].buf.k = 2; s5[0].buf.k = 2;
+                    self.ops.mult_pt(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(&mut s4[0]), &[&s2[0]], &[pt1])?;
+                    self.ops.mult_pt(&self.ctx, &mut self.ex, &self.sh, std::slice::from_mut(&mut s5[0]), &[&s3[0]], &[pt0])?;
+                    self.add_in(&mut s4[0], &s5[0])?;
+                }
+                assert_eq!(t8[4].top(self.ctx.shape)?, 6);
+                assert!((t8[4].meta.nf / ft_sf6_sq - 1.0).abs() < 1e-6);
+                for s in 0..2usize {
+                    let idx = 16 + 8 * s + c;
+                    gv_v[idx].meta = t8[4].meta; gv_v[idx].buf.k = 1;
+                    self.copy_member(&t8[4], s, &mut gv_v[idx], 0)?;
+                }
+            }
+        } else {
+            // M1/M2 standard path (u=0 @ top=6, u=1 @ top=4):
+            for s in 0..2usize {
+                gv_v[8 * s].meta = t16[9].meta; gv_v[8 * s].buf.k = 1;
+                self.copy_member(&t16[9], 8 * s, &mut gv_v[8 * s], 0)?;
+            }
+            for c in 1..8usize {
+                t8[0].meta = t16[9].meta; t8[0].buf.k = 2;
+                self.copy_member(&t16[9], c, &mut t8[0], 0)?;
+                self.copy_member(&t16[9], 8 + c, &mut t8[0], 1)?;
+                let (s0, s1) = t8.split_at_mut(1);
+                self.rot(&s0[0], -(64 * c as i64), &mut s1[0])?;
+                for s in 0..2usize {
+                    let idx = 8 * s + c;
+                    gv_v[idx].meta = s1[0].meta; gv_v[idx].buf.k = 1;
+                    self.copy_member(&s1[0], s, &mut gv_v[idx], 0)?;
+                }
+            }
+            {
+                let (_, s9rest) = t16.split_at_mut(9);
+                let (s9, s10rest) = s9rest.split_at_mut(1);
+                let (s10, s11rest) = s10rest.split_at_mut(1);
+                let (s11, s12rest) = s11rest.split_at_mut(1);
+                let (s12, s13rest) = s12rest.split_at_mut(1);
+                let (s13, s14) = s13rest.split_at_mut(1);
+                self.rot(&s9[0], -16, &mut s11[0])?;
+                self.rot(&s10[0], 48, &mut s12[0])?;
+                self.mult_pt_c("gv_g123", &s11[0], &mut s13[0], false, || {
+                    let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                    for t in 0..128 { for g in 2..8 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(1.0, 0.0); } } }
+                    v
+                })?;
+                self.mult_pt_c("gv_g0", &s12[0], &mut s14[0], false, || {
+                    let mut v = vec![Complex::new(0.0, 0.0); SLOTS];
+                    for t in 0..128 { for g in 0..2 { for h in 0..8 { v[64 * t + 8 * g + h] = Complex::new(1.0, 0.0); } } }
+                    v
+                })?;
+                self.add_in(&mut s13[0], &s14[0])?;
+                self.rescale(&mut s13[0])?;
+            }
+            for s in 0..2usize {
+                let idx0 = 16 + 8 * s;
+                gv_v[idx0].meta = t16[13].meta; gv_v[idx0].buf.k = 1;
+                self.copy_member(&t16[13], 8 * s, &mut gv_v[idx0], 0)?;
+            }
+            for c in 1..8usize {
+                t8[0].meta = t16[13].meta; t8[0].buf.k = 2;
+                self.copy_member(&t16[13], c, &mut t8[0], 0)?;
+                self.copy_member(&t16[13], 8 + c, &mut t8[0], 1)?;
+                let (s0, s1) = t8.split_at_mut(1);
+                self.rot(&s0[0], -(64 * c as i64), &mut s1[0])?;
+                for s in 0..2usize {
+                    let idx = 16 + 8 * s + c;
+                    gv_v[idx].meta = s1[0].meta; gv_v[idx].buf.k = 1;
+                    self.copy_member(&s1[0], s, &mut gv_v[idx], 0)?;
                 }
             }
         }
@@ -3313,15 +4207,17 @@ impl<'a> Eng<'a> {
         }
         let tgt_m_out = 2.0f64.powf(49.4);
         let lm_bits = lm_blocks[0].bits;
-        let od_rd: u32 = if self.cb == 5 { 0 } else { 1 };
-        let lsc_lm_est = self.lift_cf_scale[od_rd as usize];
+        let od_rd: u32 = self.od_rd;
+        let lsc_lm_est = self.lift_scale_active(od_rd);
         let s_in_lm_raw = tgt_m_out / ((1u64 << lm_bits) as f64 * 8.0 * 1.4);
         let inv_lm_snap = snap_pow_sqrt2(1.0 / (s_in_lm_raw * (1u64 << lm_bits) as f64 * lsc_lm_est));
         let s_in_lm_tgt = 1.0 / (inv_lm_snap * (1u64 << lm_bits) as f64 * lsc_lm_est);
+        let perm_lm = if self.use_stc2048 { self.pub_tbl.cos_perm_nat } else { self.pub_tbl.cos_perm_id };
+        let perm_lm_tag = if self.use_stc2048 { "nat2048" } else { "nat" };
         let s_in_lm = {
             let (s07, s7rest) = t1.split_at_mut(7);
             let (s7, stmp) = s7rest.split_at_mut(1);
-            self.fwd_16dft_to_cf(&s07[6], &mut s7[0], s_in_lm_tgt, true, false, &mut stmp[..8])?
+            self.fwd_16dft_to_cf(&s07[6], &mut s7[0], s_in_lm_tgt, &perm_lm, perm_lm_tag, false, &mut stmp[..8])?
         };
         self.sync()?;
         let fn_rms_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3338,11 +4234,11 @@ impl<'a> Eng<'a> {
         for half in 0..2usize {
             t16[0].buf.k = 16;
             for j in 0..16 { self.copy_member(&outs_lm[16 * half + j], 0, &mut t16[0], j)?; }
-            let _ = self.lift_from_cf(&mut t16[0], od_rd, self.cf_lift_cf)?;
+            let _ = self.lift_cf_active(&mut t16[0], od_rd)?;
             {
                 let (s0, s1rest) = t16.split_at_mut(1);
                 let (s1, stmp) = s1rest.split_at_mut(1);
-                self.inv_16dft_unpack(&s0[0], &mut s1[0], inv_lm_use, true, 1.0, 1.0, &mut stmp[..10])?;
+                self.unpack_cf_active(&s0[0], &mut s1[0], inv_lm_use, true, 1.0, 1.0, &mut stmp[..10])?;
             }
             for j in 0..16 {
                 outs_lm[16 * half + j].meta = t16[1].meta;
@@ -3370,10 +4266,12 @@ fn run_layer_server<'a>(
     let t0 = Instant::now();
     let u_qkv_est = calib.qkv_max / 4.5;
     let s_in_qkv_tgt = snap_pow_sqrt2(tgt_m_out / ((1u64 << lo.q.bits) as f64 * u_qkv_est * 1.4));
+    let perm_qkv = if eng.use_stc2048 { eng.pub_tbl.cos_perm_qkv } else { eng.pub_tbl.cos_perm_id };
+    let perm_qkv_tag = if eng.use_stc2048 { "qkv2048" } else { "nat" };
     let s_in_qkv = eng.enc_rmsnorm_to_cf(
         &wb.x_cur, &lo.ln1_w, lo.layer, "rms1",
         calib.var1_t0, calib.var1_t1_lo, calib.var1_t1_hi, &calib.rms1_c,
-        s_in_qkv_tgt, &mut wb.h_cf, &mut wb.t1, &mut wb.t8,
+        s_in_qkv_tgt, &perm_qkv, perm_qkv_tag, &mut wb.h_cf, &mut wb.t1, &mut wb.t8,
     )?;
     eng.sync()?;
     tm.rms1_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3386,17 +4284,17 @@ fn run_layer_server<'a>(
     tm.cf_qkv_ms = t0.elapsed().as_secs_f64() * 1e3;
     if trace { println!("  [trace] 2.cf_qkv={:.1}ms", tm.cf_qkv_ms); }
 
-    // ---- 3. Batched K=16 n32sph T1EM Lift (Q+KV together!) + ONE single K=16 inv_16dft_unpack (layer-independent!) ----
+    // ---- 3. Batched K=16 n32sph T1EM Lift (Q+KV together!) + ONE single K=16 unpack (StC_2048 fused D10 or legacy) ----
     let t0 = Instant::now();
     wb.t16[0].buf.k = 16;
     for b in 0..8 { eng.copy_member(&wb.q_perm, b, &mut wb.t16[0], b)?; }
     for b in 0..8 { eng.copy_member(&wb.kv_perm, b, &mut wb.t16[0], 8 + b)?; }
-    let lsc_qkv = eng.lift_from_cf(&mut wb.t16[0], 0, eng.cf_lift_cf)?;
+    let lsc_qkv = eng.lift_cf_active(&mut wb.t16[0], eng.qkv_rd)?;
     let qkv_fixed_inv = 1.0 / 256.0;
     {
         let (t0s, t1rest) = wb.t16.split_at_mut(1);
         let (t1s, ttmp) = t1rest.split_at_mut(1);
-        eng.inv_16dft_unpack(&t0s[0], &mut t1s[0], qkv_fixed_inv, false, 1.0, 1.0, &mut ttmp[..10])?;
+        eng.unpack_cf_active(&t0s[0], &mut t1s[0], qkv_fixed_inv, false, 1.0, 1.0, &mut ttmp[..10])?;
     }
     wb.q_perm.meta = wb.t16[1].meta; wb.q_perm.buf.k = 8;
     wb.kv_perm.meta = wb.t16[1].meta; wb.kv_perm.buf.k = 8;
@@ -3408,22 +4306,19 @@ fn run_layer_server<'a>(
     tm.lift_qkv_ms = t0.elapsed().as_secs_f64() * 1e3;
     if trace { println!("  [trace] 3.lift_qkv={:.1}ms q_perm top={:?} lv={} s_q={s_q_cur:.3e} s_kv={s_kv_cur:.3e}", tm.lift_qkv_ms, wb.q_perm.top(eng.ctx.shape), wb.q_perm.meta.level); }
 
-    // ---- 4. Batched RoPE (Q & K once!) + Order-A Extract + 3-stage Transpose (Q, K, V) + CCMM QK^T + 8-ct SinCBoot(QKM) ----
+    // ---- 4. Joint Hoisted RoPE (Q+K together!) + Batched k=3 Extract + Hoisted Transpose (Q, K, V) + CCMM QK^T + SinCBoot(QKM) ----
     let t0 = Instant::now();
     // Split kv_perm -> k_perm = 2*s_kv_cur*K, v_perm = 2*s_kv_cur*alpha_v*V (ZERO depth!)
     eng.conj(&wb.kv_perm, &mut wb.t8[0])?;
     eng.add(&wb.kv_perm, &wb.t8[0], &mut wb.k_perm)?;
     eng.sub(&wb.t8[0], &wb.kv_perm, &mut wb.v_perm)?;
     eng.mult_i_in(&mut wb.v_perm)?;
-    // Apply batched RoPE ONCE on Q (into t8[17]) and ONCE on K (-> k_rope, reused by GV_exp!)
-    {
+    // Apply joint hoisted RoPE on Q (into t8[17]) + K (-> k_rope, reused by GV_exp!), then batched k=3 Extract+Transpose for Q+K+V!
+    let v_nf_ratio = {
         let (t8_lo, t8_hi) = wb.t8.split_at_mut(17);
-        eng.enc_rope_perm(&wb.q_perm, &mut t8_hi[0], &mut wb.t1, t8_lo)?;
-        eng.enc_rope_perm(&wb.k_perm, &mut wb.k_rope, &mut wb.t1, t8_lo)?;
-        eng.enc_extract_and_transpose(&t8_hi[0], &mut wb.q_16, &mut wb.t1, &mut wb.t16)?;
-    }
-    eng.enc_extract_and_transpose(&wb.k_rope, &mut wb.k_16, &mut wb.t1, &mut wb.t16)?;
-    eng.enc_extract_and_transpose(&wb.v_perm, &mut wb.v_16, &mut wb.t1, &mut wb.t16)?;
+        eng.enc_rope_perm_qk(&wb.q_perm, &wb.k_perm, &mut t8_hi[0], &mut wb.k_rope, t8_lo, &mut wb.t16)?;
+        eng.enc_extract_and_transpose_qkv(&t8_hi[0], &wb.k_rope, &wb.v_perm, &mut wb.q_16, &mut wb.k_16, &mut wb.v_16, t8_lo, &mut wb.t16)?
+    };
     if trace { println!("  [trace] 4a.post-transpose q_16 top={:?} lv={} v_16 top={:?}", wb.q_16.top(eng.ctx.shape), wb.q_16.meta.level, wb.v_16.top(eng.ctx.shape)); }
     // Analytical fa_qk, fb_qk absorb s_q_cur*sqrt(128) and 2*s_kv_cur for FREE!
     // Snap inv_h = sc_u / (4 * target_qk) to a power of sqrt(2) so sm_ev/sm_od/sm_j0h PtCache keys share across 32L!
@@ -3435,13 +4330,13 @@ fn run_layer_server<'a>(
     let p_qk = target_qk / eng.c_unit;
     let fa_qk = p_qk.sqrt() / (s_q_cur * (HD as f64).sqrt());
     let fb_qk = p_qk.sqrt() / (2.0 * s_kv_cur);
-    let c_gain_qk_raw = eng.enc_ccmm_and_sincboot(&wb.q_16, &wb.k_16, true, fa_qk, fb_qk, &mut wb.outs16, &mut wb.t16)?;
+    let c_gain_qk_raw = eng.enc_ccmm_and_sincboot(&wb.q_16, &wb.k_16, true, fa_qk, fb_qk, 0, &mut wb.outs16, &mut wb.sb_k8, &mut wb.t16)?;
     let c_gain_qk = c_gain_qk_raw * (s_q_cur * 2.0 * s_kv_cur * (HD as f64).sqrt());
     eng.sync()?;
     tm.rope_ccmm_qk_ms = t0.elapsed().as_secs_f64() * 1e3;
-    if trace { println!("  [trace] 4b.ccmm_qk={:.1}ms outs16[0] top={:?} c_gain_qk={:.3e}", tm.rope_ccmm_qk_ms, wb.outs16[0].top(eng.ctx.shape), c_gain_qk); }
+    if trace { println!("  [trace] 4b.ccmm_qk={:.1}ms sb_k8 top={:?} c_gain_qk={:.3e}", tm.rope_ccmm_qk_ms, wb.sb_k8.top(eng.ctx.shape), c_gain_qk); }
 
-    // ---- 5. Batched k=16 Encrypted KV-cache export (L00 em or L01..L31 GV, reads k_rope & v_perm directly!) ----
+    // ---- 5. Joint k=16 Encrypted KV-cache export (L00 em or L01..L31 GV, reads k_rope & v_perm directly!) ----
     let t0 = Instant::now();
     if let Some((l0_kg, l0_vg_eff)) = kv_cfg.em_l0 {
         eng.enc_em_export_l0(
@@ -3452,7 +4347,7 @@ fn run_layer_server<'a>(
     } else {
         eng.enc_gv_export(
             &wb.k_rope, &wb.v_perm, 2.0 * s_kv_cur, 2.0 * s_kv_cur * lo.alpha_v, kv_cfg.k_div,
-            &mut wb.gv_k, &mut wb.gv_v, &mut wb.t8, &mut wb.t16, &mut wb.gu_cts, &mut wb.sw_real,
+            &mut wb.gv_k, &mut wb.gv_v, &mut wb.t8, &mut wb.t16,
         )?;
         if kv_cfg.align_k_top4 {
             eng.pack_k1_to_k(&wb.gv_k[..16], &mut wb.t16[0])?;
@@ -3470,7 +4365,7 @@ fn run_layer_server<'a>(
 
     // ---- 6. Encrypted Causal BOS-Anchored Softmax (ALL 32 GQA heads!) ----
     let t0 = Instant::now();
-    eng.enc_softmax(&wb.outs16, calib, &mut wb.p_16, &mut wb.e_16, c_gain_qk, &mut wb.t1, &mut wb.t8, &mut wb.t16)?;
+    eng.enc_softmax(&wb.sb_k8, calib, &mut wb.p_16, &mut wb.e_16, c_gain_qk, &mut wb.t1, &mut wb.t8, &mut wb.t16)?;
     eng.sync()?;
     tm.softmax_ms = t0.elapsed().as_secs_f64() * 1e3;
     if trace { println!("  [trace] 6.softmax={:.1}ms p_16 top={:?} lv={}", tm.softmax_ms, wb.p_16.top(eng.ctx.shape), wb.p_16.meta.level); }
@@ -3482,39 +4377,222 @@ fn run_layer_server<'a>(
     let target_pv_raw = 28.0 / (calib.pv_max * 1.2);
     let inv_cg_snap = snap_pow_sqrt2(1.0 / (2.0 * target_pv_raw));
     let target_pv = 1.0 / (2.0 * inv_cg_snap);
-    let p_pv = target_pv / eng.c_unit;
+    let pv_sb_rd: u32 = if eng.packed_stc.is_some() { 3 } else { 0 };
+    let c_u_pv = if pv_sb_rd == 3 { eng.c_unit_rd3 } else { eng.c_unit };
+    let p_pv = target_pv / c_u_pv;
     let fa_pv = p_pv.sqrt();
-    let v_scale_in = 2.0 * s_kv_cur * lo.alpha_v;
+    let v_scale_in = 2.0 * s_kv_cur * lo.alpha_v * v_nf_ratio;
     let fb_pv = p_pv.sqrt() / v_scale_in;
-    let c_gain_pv_raw = eng.enc_ccmm_and_sincboot(&wb.p_16, &wb.v_16, false, fa_pv, fb_pv, &mut wb.outs16, &mut wb.t16)?;
+    let c_gain_pv_raw = eng.enc_ccmm_and_sincboot(&wb.p_16, &wb.v_16, false, fa_pv, fb_pv, pv_sb_rd, &mut wb.outs16, &mut wb.sb_k8, &mut wb.t16)?;
     let c_gain_pv = c_gain_pv_raw * v_scale_in;
-    eng.enc_demerge_and_recombine_pv(&wb.outs16, c_gain_pv, &mut wb.pv_perm, &mut wb.t1, &mut wb.t8, &mut wb.t16)?;
+    eng.enc_demerge_and_recombine_pv(&wb.sb_k8, c_gain_pv, &mut wb.pv_perm, &mut wb.t1, &mut wb.t8, &mut wb.t16)?;
     eng.sync()?;
     tm.ccmm_pv_ms = t0.elapsed().as_secs_f64() * 1e3;
     if trace { println!("  [trace] 7.ccmm_pv={:.1}ms pv_perm top={:?}", tm.ccmm_pv_ms, wb.pv_perm.top(eng.ctx.shape)); }
 
-    // ---- 8. Encrypted CF dnum=2 Orbits O (1 -> 1) + Lift (od_rd -> top=14 -> inv_16dft -> top=13, nf=2^44.15!) + Residual ----
-    let od_rd: u32 = if eng.cb == 5 { 0 } else { 1 };
-    let lsc_od_est = eng.lift_cf_scale[od_rd as usize];
+    // ---- 8..14 FAST PATH ON LAYER 31 (Must-do #3: tok #128-only O + RMS2 + GU + SwiGLU + D, 100% lossless!) ----
+    let od_rd: u32 = eng.od_rd;
+    let lsc_od_est = eng.lift_scale_active(od_rd);
+    let perm_o = if eng.use_stc2048 { eng.pub_tbl.cos_perm_o } else { eng.pub_tbl.r_of_r_init };
+    let perm_o_tag = if eng.use_stc2048 { "o2048" } else { "ri" };
+    let perm_nat = if eng.use_stc2048 { eng.pub_tbl.cos_perm_nat } else { eng.pub_tbl.cos_perm_id };
+    let perm_nat_tag = if eng.use_stc2048 { "nat2048" } else { "nat" };
+
+    if lo.layer == 31 && eng.l31_fast {
+        wb.t1[17].meta = wb.pv_perm.meta; wb.t1[17].buf.k = 1;
+        eng.copy_member(&wb.pv_perm, 7, &mut wb.t1[17], 0)?;
+        wb.t1[18].meta = wb.x_cur.meta; wb.t1[18].buf.k = 1;
+        eng.copy_member(&wb.x_cur, 7, &mut wb.t1[18], 0)?;
+        let t0 = Instant::now();
+        let u_o_est = calib.o_max / 6.0;
+        let s_in_o_raw = tgt_m_out / ((1u64 << lo.o.bits) as f64 * u_o_est * 1.4);
+        let inv_o_snap = snap_pow_sqrt2(1.0 / (s_in_o_raw * (1u64 << lo.o.bits) as f64 * lsc_od_est));
+        let s_in_o_tgt = 1.0 / (inv_o_snap * (1u64 << lo.o.bits) as f64 * lsc_od_est);
+        let s_in_o = {
+            let (s0_17, s17) = wb.t1.split_at_mut(17);
+            let (s0, stmp) = s0_17.split_at_mut(1);
+            eng.fwd_16dft_to_cf(&s17[0], &mut s0[0], s_in_o_tgt, &perm_o, perm_o_tag, true, &mut stmp[..8])?
+        };
+        {
+            let (s0, s1) = wb.t1.split_at_mut(1);
+            eng.cf_exec_1toM(&s0[0], &mut [&mut s1[0]], &[&lo.o])?;
+        }
+        eng.sync()?;
+        tm.cf_o_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let lsc_o = eng.lift_cf_active(&mut wb.t1[1], od_rd)?;
+        let inv_o_exact = 1.0 / (s_in_o * (1u64 << lo.o.bits) as f64 * lsc_o);
+        let inv_o = if (inv_o_exact / inv_o_snap - 1.0).abs() < 1e-9 { inv_o_snap } else { inv_o_exact };
+        {
+            let (s02, s2rest) = wb.t1.split_at_mut(2);
+            let (s2, stmp) = s2rest.split_at_mut(1);
+            eng.unpack_cf_active(&s02[1], &mut s2[0], inv_o, true, 1.0, 1.0, &mut stmp[..10])?;
+        }
+        {
+            let (s0_18, s18rest) = wb.t1.split_at_mut(18);
+            let (s18, s19) = s18rest.split_at_mut(1);
+            eng.add(&s18[0], &s0_18[2], &mut s19[0])?;
+        }
+        eng.sync()?;
+        tm.lift_o_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let deg31 = calib.silu_t1_c.len() > 16;
+        let gu_rd = if deg31 { eng.gu_rd31 } else { eng.gu_rd15 };
+        let sc_gu_fold = 0.5 * 2.0f64.sqrt() / calib.silu_t1_b;
+        let lsc_gu_est = eng.lift_scale_active(gu_rd);
+        let t0 = Instant::now();
+        let gu_max = calib.g_t0_max.max(calib.g_t1_max).max(calib.u_t0_max).max(calib.u_t1_max);
+        let u_gu_est = gu_max / 18.0;
+        let s_in_gu_raw = tgt_m_out / ((1u64 << lo.gu[0].bits) as f64 * u_gu_est * 1.4);
+        let inv_gu_snap = snap_pow_sqrt2(sc_gu_fold / (s_in_gu_raw * (1u64 << lo.gu[0].bits) as f64 * lsc_gu_est));
+        let s_in_gu_tgt = sc_gu_fold / (inv_gu_snap * (1u64 << lo.gu[0].bits) as f64 * lsc_gu_est);
+        let s_in_gu = {
+            let (s0_17, s17rest) = wb.t1.split_at_mut(17);
+            let (s17, s18rest) = s17rest.split_at_mut(1);
+            eng.enc_rmsnorm_to_cf_b7(
+                &s18rest[1], &lo.ln2_w, lo.layer, "rms2",
+                calib.var2_t1_lo, calib.var2_t1_hi, &calib.rms2_c, s_in_gu_tgt,
+                &perm_nat, perm_nat_tag, &mut s17[0], s0_17,
+            )?
+        };
+        eng.sync()?;
+        tm.rms2_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        {
+            let (s0_7, s7rest) = wb.t1.split_at_mut(7);
+            let mut out_refs: Vec<&mut Ct<'a, W>> = s0_7.iter_mut().collect();
+            let blk_refs: Vec<&OrbitsBlock> = lo.gu.iter().collect();
+            eng.cf_exec_1toM(&s7rest[10], &mut out_refs, &blk_refs)?;
+        }
+        eng.sync()?;
+        tm.cf_gu_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let gu_bits = lo.gu[0].bits;
+        wb.t8[0].buf.k = 7;
+        for blk in 0..7usize { eng.copy_member(&wb.t1[blk], 0, &mut wb.t8[0], blk)?; }
+        let lsc_gu = eng.lift_cf_active(&mut wb.t8[0], gu_rd)?;
+        let inv_gu_exact = (1.0 / (s_in_gu * (1u64 << gu_bits) as f64 * lsc_gu)) * sc_gu_fold;
+        let inv_gu = if (inv_gu_exact / inv_gu_snap - 1.0).abs() < 1e-9 { inv_gu_snap } else { inv_gu_exact };
+        {
+            let (s0, s1rest) = wb.t8.split_at_mut(1);
+            let (s1, stmp) = s1rest.split_at_mut(1);
+            eng.unpack_cf_active(&s0[0], &mut s1[0], inv_gu, true, 1.0, 1.0, &mut stmp[..10])?;
+        }
+        eng.sync()?;
+        tm.lift_gu_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let half_unscale = 0.5 * calib.silu_t1_b / 2.0f64.sqrt();
+        {
+            let (s0_2, s2rest) = wb.t8.split_at_mut(2);
+            let (s0, s1) = s0_2.split_at_mut(1);
+            let (s2, s3rest) = s2rest.split_at_mut(1);
+            let (s3, s4rest) = s3rest.split_at_mut(1);
+            let (s4, sps) = s4rest.split_at_mut(1);
+            eng.conj(&s1[0], &mut s4[0])?;
+            eng.add(&s1[0], &s4[0], &mut s2[0])?;
+            eng.sub(&s4[0], &s1[0], &mut s3[0])?;
+            eng.mult_i_in(&mut s3[0])?;
+            eng.square(&s2[0], &mut s4[0], true)?;
+            eng.add_scalar_in(&mut s4[0], -1.0)?;
+            eng.eval_cheb_ps(&s4[0], -1.0, 1.0, &calib.silu_t1_c, &mut s0[0], sps)?;
+            eng.mult_scalar(&s2[0], Complex::new(half_unscale, 0.0), &mut sps[0], true)?;
+            eng.add_in(&mut s0[0], &sps[0])?;
+            eng.mult(&s0[0], &s3[0], &mut sps[0], true)?;
+            eng.copy(&sps[0], &mut s0[0])?;
+        }
+        eng.sync()?;
+        tm.swiglu_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let d_sc_est = calib.d_out_max * (2.0f64.sqrt() / calib.silu_t1_b);
+        let u_d_est = (d_sc_est / 5.0).max(0.01);
+        let sc_d_unfold = calib.silu_t1_b / 2.0f64.sqrt();
+        let s_in_d_raw = tgt_m_out / ((1u64 << lo.d[0].bits) as f64 * u_d_est * 1.4);
+        let inv_d_snap = snap_pow_sqrt2(sc_d_unfold / (s_in_d_raw * (1u64 << lo.d[0].bits) as f64 * lsc_od_est));
+        let s_in_d_tgt = sc_d_unfold / (inv_d_snap * (1u64 << lo.d[0].bits) as f64 * lsc_od_est);
+        wb.t8[2].meta = wb.t8[0].meta; wb.t8[2].buf.k = 3;
+        wb.t8[3].meta = wb.t8[0].meta; wb.t8[3].buf.k = 3;
+        {
+            let (s0_2, s2rest) = wb.t8.split_at_mut(2);
+            let (s2, s3) = s2rest.split_at_mut(1);
+            for m in 0..3usize {
+                eng.copy_member(&s0_2[0], 2 * m, &mut s2[0], m)?;
+                eng.copy_member(&s0_2[0], 2 * m + 1, &mut s3[0], m)?;
+            }
+            eng.mult_i_in(&mut s3[0])?;
+            eng.add_in(&mut s2[0], &s3[0])?;
+        }
+        wb.t8[1].meta = wb.t8[2].meta; wb.t8[1].buf.k = 4;
+        {
+            let (s0, s1rest) = wb.t8.split_at_mut(1);
+            let (s1, s2rest) = s1rest.split_at_mut(1);
+            for m in 0..3usize { eng.copy_member(&s2rest[0], m, &mut s1[0], m)?; }
+            eng.copy_member(&s0[0], 6, &mut s1[0], 3)?;
+        }
+        let s_in_d = {
+            let (s02, s2rest) = wb.t8.split_at_mut(2);
+            let (s2, stmp) = s2rest.split_at_mut(1);
+            eng.fwd_16dft_to_cf(&s02[1], &mut s2[0], s_in_d_tgt, &perm_nat, perm_nat_tag, true, &mut stmp[..8])?
+        };
+        for m in 0..4usize {
+            wb.t1[m].meta = wb.t8[2].meta; wb.t1[m].buf.k = 1;
+            eng.copy_member(&wb.t8[2], m, &mut wb.t1[m], 0)?;
+        }
+        {
+            let (s04, s4rest) = wb.t1.split_at_mut(4);
+            let in_refs: Vec<&Ct<'a, W>> = s04.iter().collect();
+            let blk_refs: Vec<&OrbitsBlock> = lo.d.iter().collect();
+            eng.cf_exec_Mto1(&in_refs, &mut s4rest[0], &blk_refs)?;
+        }
+        eng.sync()?;
+        tm.cf_d_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let lsc_d = eng.lift_cf_active(&mut wb.t1[4], od_rd)?;
+        let inv_d_exact = (1.0 / (s_in_d * (1u64 << lo.d[0].bits) as f64 * lsc_d)) * sc_d_unfold;
+        let inv_d = if (inv_d_exact / inv_d_snap - 1.0).abs() < 1e-9 { inv_d_snap } else { inv_d_exact };
+        {
+            let (s05, s5rest) = wb.t1.split_at_mut(5);
+            let (s5, stmp) = s5rest.split_at_mut(1);
+            eng.unpack_cf_active(&s05[4], &mut s5[0], inv_d, true, 1.0, 1.0, &mut stmp[..10])?;
+        }
+        {
+            let (s0_19, s19) = wb.t1.split_at_mut(19);
+            let (s0_6, s6rest) = s0_19.split_at_mut(6);
+            eng.add(&s19[0], &s0_6[5], &mut s6rest[0])?;
+        }
+        wb.x_cur.meta = wb.t1[6].meta;
+        eng.copy_member(&wb.t1[6], 0, &mut wb.x_cur, 7)?;
+        eng.sync()?;
+        tm.lift_d_ms = t0.elapsed().as_secs_f64() * 1e3;
+        tm.total_ms = t_layer.elapsed().as_secs_f64() * 1e3;
+        return Ok(tm);
+    }
+
+    // ---- 8. Encrypted CF dnum=2 Orbits O (1 -> 1) + Lift (od_rd) + Unpack + Residual ----
     let t0 = Instant::now();
     let u_o_est = calib.o_max / 6.0;
     let s_in_o_raw = tgt_m_out / ((1u64 << lo.o.bits) as f64 * u_o_est * 1.4);
     let inv_o_snap = snap_pow_sqrt2(1.0 / (s_in_o_raw * (1u64 << lo.o.bits) as f64 * lsc_od_est));
     let s_in_o_tgt = 1.0 / (inv_o_snap * (1u64 << lo.o.bits) as f64 * lsc_od_est);
-    let s_in_o = eng.fwd_16dft_to_cf(&wb.pv_perm, &mut wb.h_cf, s_in_o_tgt, false, true, &mut wb.t8)?;
+    let s_in_o = eng.fwd_16dft_to_cf(&wb.pv_perm, &mut wb.h_cf, s_in_o_tgt, &perm_o, perm_o_tag, true, &mut wb.t8)?;
     eng.cf_exec_1toM(&wb.h_cf, &mut [&mut wb.o_out], &[&lo.o])?;
     eng.sync()?;
     tm.cf_o_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
-    let lsc_o = eng.lift_from_cf(&mut wb.o_out, od_rd, eng.cf_lift_cf)?;
+    let lsc_o = eng.lift_cf_active(&mut wb.o_out, od_rd)?;
     let inv_o_exact = 1.0 / (s_in_o * (1u64 << lo.o.bits) as f64 * lsc_o);
     let inv_o = if (inv_o_exact / inv_o_snap - 1.0).abs() < 1e-9 { inv_o_snap } else { inv_o_exact };
     if trace { println!("  [trace] 8b.lift_o o_out top={:?} lv={} nf=2^{:.2}", wb.o_out.top(eng.ctx.shape), wb.o_out.meta.level, wb.o_out.meta.nf.log2()); }
     eng.copy(&wb.o_out, &mut wb.t8[10])?;
     {
         let (t8_lo, t8_hi) = wb.t8.split_at_mut(10);
-        eng.inv_16dft_unpack(&t8_hi[0], &mut wb.o_out, inv_o, true, 1.0, 1.0, &mut t8_lo[..10])?;
+        eng.unpack_cf_active(&t8_hi[0], &mut wb.o_out, inv_o, true, 1.0, 1.0, &mut t8_lo[..10])?;
     }
     eng.add(&wb.x_cur, &wb.o_out, &mut wb.x_mid)?;
     eng.sync()?;
@@ -3524,14 +4602,9 @@ fn run_layer_server<'a>(
     // ---- 9. Encrypted RMSNorm2 + fused ln2_w + Orbits pack + fwd_16dft ----
     let need_bos_split = (calib.silu_t0_b - calib.silu_t1_b).abs() > 1e-6 || (calib.c_bos_d - 1.0).abs() > 1e-9;
     let deg31 = calib.silu_t1_c.len() > 16 || calib.silu_t0_c.len() > 16;
-    // On n32sph cb=4, rd=0 lands at (34,top=16,nf=sf(16)) and rd=1 lands at (36,top=14,nf=sf(14)) — BOTH exact canonical sf(top)!
-    let gu_rd: u32 = if eng.cb == 5 {
-        0
-    } else {
-        if deg31 { 0 } else { 1 }
-    };
+    let gu_rd: u32 = if deg31 { eng.gu_rd31 } else { eng.gu_rd15 };
     let sc_gu_fold = 0.5 * 2.0f64.sqrt() / calib.silu_t1_b;
-    let lsc_gu_est = eng.lift_cf_scale[gu_rd as usize];
+    let lsc_gu_est = eng.lift_scale_active(gu_rd);
     let t0 = Instant::now();
     let gu_max = calib.g_t0_max.max(calib.g_t1_max).max(calib.u_t0_max).max(calib.u_t1_max);
     let u_gu_est = gu_max / 18.0;
@@ -3541,7 +4614,7 @@ fn run_layer_server<'a>(
     let s_in_gu = eng.enc_rmsnorm_to_cf(
         &wb.x_mid, &lo.ln2_w, lo.layer, "rms2",
         calib.var2_t0, calib.var2_t1_lo, calib.var2_t1_hi, &calib.rms2_c,
-        s_in_gu_tgt, &mut wb.h_cf, &mut wb.t1, &mut wb.t8,
+        s_in_gu_tgt, &perm_nat, perm_nat_tag, &mut wb.h_cf, &mut wb.t1, &mut wb.t8,
     )?;
     eng.sync()?;
     tm.rms2_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3556,7 +4629,7 @@ fn run_layer_server<'a>(
     eng.sync()?;
     tm.cf_gu_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    // ---- 11. Batched K=16 n32sph T1EM Lift GU (3x16 + 8 = 56 cts) + K=16 unpack (+ optional 2 K=7 BOS/t1 unpacks!) ----
+    // ---- 11. Batched K=16 n32sph T1EM Lift GU (3x16 + 8 = 56 cts) + K=16 unpack (+ optional K=7 BOS/t1 unpacks!) ----
     let t0 = Instant::now();
     let ratio_b = calib.silu_t1_b / calib.silu_t0_b;
     let gu_bits = lo.gu[0].bits;
@@ -3566,7 +4639,7 @@ fn run_layer_server<'a>(
         wb.t16[0].buf.k = 16;
         for b in 0..8 { eng.copy_member(&wb.gu_cts[2 * pair], b, &mut wb.t16[0], b)?; }
         for b in 0..8 { eng.copy_member(&wb.gu_cts[2 * pair + 1], b, &mut wb.t16[0], 8 + b)?; }
-        let lsc_gu = eng.lift_from_cf(&mut wb.t16[0], gu_rd, eng.cf_lift_cf)?;
+        let lsc_gu = eng.lift_cf_active(&mut wb.t16[0], gu_rd)?;
         let inv_gu_exact = (1.0 / (s_in_gu * (1u64 << gu_bits) as f64 * lsc_gu)) * sc_gu_fold;
         let inv_gu = if (inv_gu_exact / inv_gu_snap - 1.0).abs() < 1e-9 { inv_gu_snap } else { inv_gu_exact };
         inv_gu_common = inv_gu;
@@ -3581,7 +4654,7 @@ fn run_layer_server<'a>(
         {
             let (t0s, t1rest) = wb.t16.split_at_mut(1);
             let (t1s, ttmp) = t1rest.split_at_mut(1);
-            eng.inv_16dft_unpack(&t0s[0], &mut t1s[0], inv_gu, true, 1.0, 1.0, &mut ttmp[..10])?;
+            eng.unpack_cf_active(&t0s[0], &mut t1s[0], inv_gu, true, 1.0, 1.0, &mut ttmp[..10])?;
         }
         for j in 0..2 {
             let blk = 2 * pair + j;
@@ -3590,17 +4663,35 @@ fn run_layer_server<'a>(
             for b in 0..8 { eng.copy_member(&wb.t16[1], 8 * j + b, &mut wb.gu_cts[blk], b)?; }
         }
     }
-    let lsc_gu6 = eng.lift_from_cf(&mut wb.gu_cts[6], gu_rd, eng.cf_lift_cf)?;
+    let lsc_gu6 = eng.lift_cf_active(&mut wb.gu_cts[6], gu_rd)?;
     let inv_gu6_exact = (1.0 / (s_in_gu * (1u64 << gu_bits) as f64 * lsc_gu6)) * sc_gu_fold;
     let inv_gu6 = if (inv_gu6_exact / inv_gu_snap - 1.0).abs() < 1e-9 { inv_gu_snap } else { inv_gu6_exact };
     if need_bos_split { eng.copy_member(&wb.gu_cts[6], 0, &mut wb.t8[12], 6)?; }
     eng.copy(&wb.gu_cts[6], &mut wb.t8[10])?;
     {
         let (t8_lo, t8_hi) = wb.t8.split_at_mut(10);
-        eng.inv_16dft_unpack(&t8_hi[0], &mut wb.gu_cts[6], inv_gu6, true, 1.0, 1.0, &mut t8_lo[..10])?;
+        eng.unpack_cf_active(&t8_hi[0], &mut wb.gu_cts[6], inv_gu6, true, 1.0, 1.0, &mut t8_lo[..10])?;
         if need_bos_split {
-            eng.inv_16dft_unpack(&t8_hi[2], &mut wb.gu_bos0, inv_gu_common, true, ratio_b, 0.0, &mut t8_lo[..10])?;
-            eng.inv_16dft_unpack(&t8_hi[2], &mut wb.gu_t10, inv_gu_common, true, 0.0, 1.0, &mut t8_lo[..10])?;
+            if eng.use_stc2048 {
+                if eng.packed_stc.is_some() {
+                    eng.orbits_unpack_after_s3_pair(
+                        &t8_hi[2],
+                        &mut wb.gu_bos0, inv_gu_common, ratio_b, 0.0,
+                        &mut wb.gu_t10, inv_gu_common, 0.0, 1.0,
+                        &mut t8_lo[..10],
+                    )?;
+                } else {
+                    eng.fused_d10_orbits_unpack_pair(
+                        &t8_hi[2],
+                        &mut wb.gu_bos0, inv_gu_common, ratio_b, 0.0,
+                        &mut wb.gu_t10, inv_gu_common, 0.0, 1.0,
+                        &mut t8_lo[..10],
+                    )?;
+                }
+            } else {
+                eng.inv_16dft_unpack(&t8_hi[2], &mut wb.gu_bos0, inv_gu_common, true, ratio_b, 0.0, &mut t8_lo[..10])?;
+                eng.inv_16dft_unpack(&t8_hi[2], &mut wb.gu_t10, inv_gu_common, true, 0.0, 1.0, &mut t8_lo[..10])?;
+            }
         }
     }
     if trace { println!("  [trace] 11a.lift_gu gu[0] top={:?} lv={} gu_rd={gu_rd} bos_split={need_bos_split} silu_deg=({},{})",
@@ -3644,7 +4735,7 @@ fn run_layer_server<'a>(
         {
             let (s0, s1rest) = wb.t16.split_at_mut(1);
             let (s1, stmp) = s1rest.split_at_mut(1);
-            s_in_d = eng.fwd_16dft_to_cf(&s0[0], &mut s1[0], s_in_d_tgt, true, true, &mut stmp[..8])?;
+            s_in_d = eng.fwd_16dft_to_cf(&s0[0], &mut s1[0], s_in_d_tgt, &perm_nat, perm_nat_tag, true, &mut stmp[..8])?;
         }
         for sub in 0..2usize {
             let m = 2 * pair + sub;
@@ -3661,16 +4752,15 @@ fn run_layer_server<'a>(
     eng.sync()?;
     tm.cf_d_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    // ---- 14. Lift D (k=8, od_rd -> top=14 -> inv_16dft -> top=13, nf=2^44.15!) + Final Residual! ----
+    // ---- 14. Lift D (k=8, od_rd) + Unpack + Final Residual! ----
     let t0 = Instant::now();
-    let lsc_d = eng.lift_from_cf(&mut wb.o_out, od_rd, eng.cf_lift_cf)?;
+    let lsc_d = eng.lift_cf_active(&mut wb.o_out, od_rd)?;
     let inv_d_exact = (1.0 / (s_in_d * (1u64 << lo.d[0].bits) as f64 * lsc_d)) * sc_d_unfold;
     let inv_d = if (inv_d_exact / inv_d_snap - 1.0).abs() < 1e-9 { inv_d_snap } else { inv_d_exact };
-    // Unpack ct=1..7 with r0_extra=1.0, and ct=0 with r0_extra = 1.0 / calib.c_bos_d!
     eng.copy(&wb.o_out, &mut wb.t8[10])?;
     {
         let (t8_lo, t8_hi) = wb.t8.split_at_mut(10);
-        eng.inv_16dft_unpack(&t8_hi[0], &mut wb.o_out, inv_d, true, 1.0, 1.0, &mut t8_lo[..10])?;
+        eng.unpack_cf_active(&t8_hi[0], &mut wb.o_out, inv_d, true, 1.0, 1.0, &mut t8_lo[..10])?;
     }
     if (calib.c_bos_d - 1.0).abs() > 1e-9 {
         wb.t1[0].meta = wb.t8[10].meta;
@@ -3678,7 +4768,7 @@ fn run_layer_server<'a>(
         eng.copy_member(&wb.t8[10], 0, &mut wb.t1[0], 0)?;
         let (s0, s1rest) = wb.t1.split_at_mut(1);
         let (s1, stmp) = s1rest.split_at_mut(1);
-        eng.inv_16dft_unpack(&s0[0], &mut s1[0], inv_d, true, 1.0 / calib.c_bos_d, 1.0, &mut stmp[..10])?;
+        eng.unpack_cf_active(&s0[0], &mut s1[0], inv_d, true, 1.0 / calib.c_bos_d, 1.0, &mut stmp[..10])?;
         eng.copy_member(&s1[0], 0, &mut wb.o_out, 0)?;
     }
     eng.add(&wb.x_mid, &wb.o_out, &mut wb.x_cur)?;
@@ -3696,7 +4786,51 @@ fn main() -> Res<()> {
     };
     let mode = get_arg("--mode", "layer1");
     let prompt_arg = get_arg("--prompt", "wiki,chat,code");
-    let cb: u32 = get_arg("--cb", "4").parse()?;
+    let cb: u32 = get_arg("--cb", "5").parse()?;
+    let cts_alt: u32 = get_arg("--cts-alt", "0").parse()?;
+    let dim1_cts: u32 = get_arg("--dim1-cts", "0").parse()?;
+    let dim1_stc: u32 = get_arg("--dim1-stc", "32").parse()?;
+    let lt_grp: i32 = get_arg("--lt-grp", "1").parse()?;
+    let lt_regen: usize = get_arg("--lt-regen", "2").parse()?;
+    let ksk_cached: bool = get_arg("--ksk-cached", "0") != "0";
+    let em_cached: bool = get_arg("--em-cached", "0") != "0";
+    let er_angle: bool = get_arg("--er-angle", "1") != "0";
+    let cf_slot: u32 = get_arg("--cf-slot", if er_angle { "7" } else { "13" }).parse()?;
+    let cf_sinc: u32 = get_arg("--cf-sinc", if er_angle { "11" } else { "13" }).parse()?;
+    let merge_s2d: bool = get_arg("--merge-s2d", "0") != "0";
+    let use_stc2048: bool = get_arg("--use-stc2048", "1") != "0";
+    let cts_g1: bool = get_arg("--cts-g1", "0") != "0";
+    let use_packed_stc: bool = get_arg("--packed-stc", if use_stc2048 { "1" } else { "0" }) != "0";
+    let pstc_b8: bool = get_arg("--pstc-b8", "1") != "0";
+    let pinned_weights: bool = get_arg("--pinned-weights", "0") != "0";
+    let on_gpu = !pinned_weights;
+    let l31_fast: bool = get_arg("--l31-fast", "1") != "0";
+    let (def_qkv_rd, def_gu31_rd, def_gu15_rd, def_od_rd) = if use_stc2048 {
+        if er_angle {
+            match cb {
+                3 => (3u32, 3u32, 3u32, 3u32),
+                4 => (3u32, 3u32, 3u32, 3u32),
+                _ => (2u32, 2u32, 3u32, 3u32), // cb=5 + er_angle: rd=2->top14 (QKV/GU31), rd=3->top13 (GU15/O/D/LM)!
+            }
+        } else {
+            match cb {
+                3 => (2u32, 2u32, 3u32, 3u32),
+                4 => (1u32, 1u32, 2u32, 3u32),
+                _ => (0u32, 0u32, 0u32, 1u32),
+            }
+        }
+    } else {
+        match cb {
+            3 => (1u32, 1u32, 2u32, 2u32),
+            4 => (0u32, 0u32, 1u32, 1u32),
+            _ => (0u32, 0u32, 0u32, 0u32),
+        }
+    };
+    let def_qkv_rd = if mode == "m3_prefill" && er_angle && cb == 5 && def_qkv_rd >= 2 { 1u32 } else { def_qkv_rd };
+    let qkv_rd: u32 = get_arg("--qkv-rd", &def_qkv_rd.to_string()).parse()?;
+    let gu_rd31: u32 = get_arg("--gu-rd31", &def_gu31_rd.to_string()).parse()?;
+    let gu_rd15: u32 = get_arg("--gu-rd15", &def_gu15_rd.to_string()).parse()?;
+    let od_rd: u32 = get_arg("--od-rd", &def_od_rd.to_string()).parse()?;
     let sm_n_sq: usize = get_arg("--sm-nsq", "3").parse()?;
     let out_json = get_arg("--out-json", "work/m1_layer1_receipt.json");
     let sk_file = get_arg("--sk-file", "");
@@ -3719,7 +4853,7 @@ fn main() -> Res<()> {
     let cos_128 = load_f32(&data_dir.join("cos_128.f32"))?;
     let sin_128 = load_f32(&data_dir.join("sin_128.f32"))?;
 
-    // === Initialize n32sph CKKS + CCMM + T1EM (cb=4 or 5, rd=3, grp=1) ===
+    // === Initialize n32sph CKKS + CCMM + T1EM (cb=3/4/5, rd=0..3, lt_grp, merge_s2d, StC_2048!) ===
     let chain = Chain::generate(&ChainSpec::n32sph())?;
     let n = chain.n;
     let cshape = pc_shadow::ChainShape::of(&chain);
@@ -3727,18 +4861,42 @@ fn main() -> Res<()> {
     setup.k_max = KMAX;
     setup.real = false;
     setup.em_fuse_rescale = true;
-    setup.lt_group = 1;
+    setup.merge_s2d = merge_s2d;
+    setup.lt_group = lt_grp;
     setup.level_budget = [cb, 3];
+    setup.cts_alt_budget = cts_alt;
+    setup.dim1 = [dim1_cts, dim1_stc];
+    let ks_src = if ksk_cached { KskSource::Cached } else { KskSource::Regen };
+    setup.ks_source = ks_src;
+    setup.lt_baby = ks_src;
+    setup.lt_regen_digits = if ksk_cached { 0 } else { lt_regen };
+    if ksk_cached {
+        setup.lt_tails = false;
+    }
+    if er_angle {
+        setup.evalmod_amp = -16.0;
+    }
+    setup.em_relin = if em_cached { KskSource::Cached } else { KskSource::Regen };
     setup.raise_drops = vec![0, 1, 2, 3];
     let mut sf = StcFirstSetup::n32_shipped();
     sf.cache_slots = 8;
-    let cf_sinc = 13u32;
     let op_lv = ccmm::operand_level_on(cshape);
     let bottom_lv = pc_shadow::meta::level_from_top_limb(cshape, 1)?;
     let operand_lv = 36u32;
     let r_sinc = Route { stc_first: true, cf: Some(cf_sinc), ..Route::dense() };
     let mut bcfg = BtsConfig::n32_shipped();
-    if cb == 5 {
+    if er_angle {
+        let lv_er = match cb { 3 => 20u32, 4 => 22u32, _ => 24u32 };
+        let ler = pc_shadow::Landing { level: lv_er, deg: 2 };
+        bcfg.bootstrap_level = lv_er;
+        bcfg.staged = ler;
+        bcfg.landings.insert(0, ler);
+    } else if cb == 3 {
+        let l26 = pc_shadow::Landing { level: 26, deg: 1 };
+        bcfg.bootstrap_level = 26;
+        bcfg.staged = l26;
+        bcfg.landings.insert(0, l26);
+    } else if cb == 5 {
         let l30 = pc_shadow::Landing { level: 30, deg: 1 };
         bcfg.bootstrap_level = 30;
         bcfg.staged = l30;
@@ -3748,8 +4906,12 @@ fn main() -> Res<()> {
     let land = bcfg.landing(cshape, &Quirks::none(), &r_sinc, operand_lv, 1)?;
     let st_tbl = pc_core::scale::ScaleTables::precompute(&chain)?;
     let s0 = ccmm::stage0_level_on(&st_tbl, &CtMeta::new(land.level, land.deg));
-    // Compute exact 3-stage StC landing level after HalfBTS(rd) for ANY cb (cb=4 or cb=5)!
+    // Compute exact 3-stage StC (skip_mask=0) AND 2-stage StC_2048 (skip_mask=4) landing levels for rd=0..3!
     let mut cf_out_lv = [0u32; 4];
+    let mut cf_out_lv_2048 = [0u32; 4];
+    let mut cf_in_tops = [0usize; 4];
+    let mut sb_in_top = pc_shadow::meta::top_limb(cshape, land.level)? as usize;
+    if land.deg == 2 { sb_in_top -= st_tbl.drop[sb_in_top]; }
     let mut shapes = vec![
         StcHighShape { out_level: op_lv, skip_mask: 1 },
         StcHighShape { out_level: s0, skip_mask: 6 },
@@ -3759,15 +4921,57 @@ fn main() -> Res<()> {
         let l_rd = bcfg.landing(cshape, &Quirks::none(), &r_rd, operand_lv, 1)?;
         let mut top = pc_shadow::meta::top_limb(cshape, l_rd.level)? as usize;
         if l_rd.deg == 2 { top -= st_tbl.drop[top]; }
-        for _ in 0..3 { top -= st_tbl.drop[top]; }
-        let olv = pc_shadow::meta::level_from_top_limb(cshape, top as u32)?;
-        cf_out_lv[rd as usize] = olv;
-        if !shapes.iter().any(|s| s.out_level == olv && s.skip_mask == 0) {
-            shapes.push(StcHighShape { out_level: olv, skip_mask: 0 });
+        cf_in_tops[rd as usize] = top;
+        let mut top2 = top;
+        for _ in 0..2 { top2 -= st_tbl.drop[top2]; }
+        let olv2 = pc_shadow::meta::level_from_top_limb(cshape, top2 as u32)?;
+        cf_out_lv_2048[rd as usize] = olv2;
+        if !shapes.iter().any(|s| s.out_level == olv2 && s.skip_mask == 4) {
+            shapes.push(StcHighShape { out_level: olv2, skip_mask: 4 });
+        }
+        let mut top3 = top2;
+        top3 -= st_tbl.drop[top3];
+        let olv3 = pc_shadow::meta::level_from_top_limb(cshape, top3 as u32)?;
+        cf_out_lv[rd as usize] = olv3;
+        if !use_stc2048 && !shapes.iter().any(|s| s.out_level == olv3 && s.skip_mask == 0) {
+            shapes.push(StcHighShape { out_level: olv3, skip_mask: 0 });
         }
     }
     sf.high = Some(StcHighSetup { shapes, slots: 4 });
-    let plan = StcFirstPlan::new(&chain, &setup, &sf)?;
+    let mut plan = StcFirstPlan::new(&chain, &setup, &sf)?;
+
+    // Win 0: Upgrade cb=5 CtS stages 1..4 to g=1 (b_step=16, g_step=1 -> ZERO giant rotations across all 5 CtS stages!)
+    if cts_g1 && cb == 5 && cts_alt == 0 {
+        let er_cts = if er_angle { 0.8379818158757222f64.sqrt() } else { 1.0 };
+        let mut fg = cts_stc_factors(n, SLOTS as u32, [5, 3], [0, dim1_stc], er_cts, 1.0)?;
+        for s in 0..4usize {
+            fg.cts[s].b = 1;
+            fg.cts[s].g = 16;
+        }
+        let lay_g1 = fg.fides_layout();
+        for (vi, v) in plan.dense.variants.iter_mut().enumerate() {
+            for (i, stage) in lay_g1.cts.iter().enumerate() {
+                let seg = &mut v.cts[i];
+                let (geom, coeffs) = fold_periodic_giants(n, LtGeom::from_fides(stage), diag_coeffs(&chain, &stage.pts, seg.nf)?);
+                if i == 0 {
+                    assert_eq!(coeffs, seg.coeffs, "cts_g1 stage 0 mismatch on variant {vi}!");
+                }
+                let width = stage_width(n, &coeffs);
+                seg.geom = geom;
+                seg.coeffs = coeffs;
+                seg.width = width;
+            }
+        }
+        println!("  [cts-g1] Upgraded ALL 5 CtS stages to g=1 (0 giant rots! stage0={} diags, stages1..4=15 diags each)",
+                 plan.dense.variants[0].cts[0].geom.npts);
+    }
+
+    // Win A: Build Packed StC [3, 2, 3, 3, 4] plan!
+    let packed_stc_plan = if use_packed_stc && use_stc2048 {
+        Some(PackedStcPlan::build(&chain, cb, &st_tbl, sb_in_top, cf_in_tops, pstc_b8)?)
+    } else {
+        None
+    };
 
     // Print exact n32sph level<->top grid for full transparency!
     let mut valid_tops = Vec::new();
@@ -3776,9 +4980,9 @@ fn main() -> Res<()> {
             valid_tops.push((lv, t));
         }
     }
-    println!("[prefill32] n32sph cb={cb} rd=3 sm_nsq={sm_n_sq} | q.len={} cshape.n_q={} op_lv={op_lv} s0={s0} bottom_lv={bottom_lv} land=({},{}) land_top={:?}",
-             chain.q.len(), cshape.n_q, land.level, land.deg, pc_shadow::meta::top_limb(cshape, land.level));
-    println!("[prefill32] valid (level, top) all ({}): {:?}", valid_tops.len(), valid_tops);
+    println!("[prefill32] n32sph cb={cb} cts_alt={cts_alt} er_angle={er_angle} cts_g1={cts_g1} packed_stc={use_packed_stc} dim1=({dim1_cts},{dim1_stc}) lt_grp={lt_grp} lt_regen={lt_regen} cached={ksk_cached} em_cached={em_cached} stc2048={use_stc2048} pinned={pinned_weights} l31_fast={l31_fast} rds=(qkv:{qkv_rd},gu31:{gu_rd31},gu15:{gu_rd15},od:{od_rd}) sm_nsq={sm_n_sq}");
+    println!("[prefill32] q.len={} op_lv={op_lv} s0={s0} bottom_lv={bottom_lv} land=({},{}) land_top={:?} cf_out_lv_2048={cf_out_lv_2048:?}",
+             chain.q.len(), land.level, land.deg, pc_shadow::meta::top_limb(cshape, land.level));
 
     let mut geoms: Vec<LtGeom> = Vec::new();
     for v in &plan.dense.variants {
@@ -3786,6 +4990,11 @@ fn main() -> Res<()> {
     }
     geoms.extend(plan.input.iter().map(|h| h.geom));
     geoms.extend(plan.sources.iter().flatten().map(|s| s.geom));
+    if let Some(ref psp) = packed_stc_plan {
+        for s in psp.all_specs() {
+            geoms.push(s.geom);
+        }
+    }
     let mut steps = rot_steps(&geoms, n);
     steps.extend(extra_prefill_steps());
     let spec = KeySetSpec {
@@ -3808,17 +5017,22 @@ fn main() -> Res<()> {
     mp.reserve("decrypt", Decryptor::<W>::bytes(&lay, 4, KMAX));
     mp.reserve("ks.plans", KsPlans::bytes::<W>(&chain, KMAX)?);
     mp.reserve("ks.regen_a", pc_gpu::ks::KsWork::<W>::regen_bytes(&lay, chain.dnum()));
-    mp.reserve("pf.groups", (steps.len() + 2) * KeyGroup::bytes(1, true));
+    mp.reserve("pf.groups", (steps.len() + 2) * KeyGroup::bytes(1, true) + 24 * KeyGroup::bytes(16, true));
+    mp.reserve("ks.keygroup", (steps.len() + 2) * KeyGroup::bytes(1, true) + 24 * KeyGroup::bytes(16, true));
     let ocfg = OpsCfg::default();
     Ops::<W>::reserve(&mut mp, &ocfg);
+    mp.reserve("relin.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(&chain, &lay, KMAX)?);
     let (req, wshape) = plan.mem::<W>()?;
     req.reserve(&mut mp);
+    if let Some(ref psp) = packed_stc_plan {
+        mp.reserve("packed.stc", psp.bytes(&lay, &chain.primes(), KMAX)?);
+    }
     mp.reserve("bts.work", BtsWork::<W>::bytes(&lay, wshape));
     let ccfg = CcmmCfg::default();
     mp.reserve("ccmm", Ccmm::<W>::bytes(&ccfg));
     let ctb = |k: usize| pc_cuda::Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, k));
     // Reserve WorkBufs + pt_ct + pt_slab:
-    mp.reserve("pf.cts", 104 * ctb(1) + 52 * ctb(8) + 24 * ctb(16));
+    mp.reserve("pf.cts", 104 * ctb(1) + 52 * ctb(8) + 25 * ctb(16));
     mp.reserve("pf.ptslab", pc_cuda::Arena::bytes_for::<W>(PT_SLAB_WORDS));
     mp.reserve("limbs.monomial", MonomialTable::<W>::bytes(chain.q.len(), n));
     let arena = Box::leak(Box::new(mp.allocate(&dev)?));
@@ -3827,6 +5041,7 @@ fn main() -> Res<()> {
     let ctx = Context::<W, M>::new(arena, &ex.copy, chain.clone(), &mp)?;
     let kplans = KsPlans::new(arena, &ex.compute, &ctx, KMAX)?;
     let mut ops = Ops::new(arena, &dev, &ex.compute, &ctx, ocfg)?;
+    ops.rr = Some(pc_gpu::relin::RelinRescaler::new(arena, &ex.compute, &ctx, KMAX)?);
     let mut work = BtsWork::<W>::new(arena, lay, wshape)?;
     let mut keys = KeySet::<W>::carve(arena, &chain, &spec, KskLayout::Dense)?;
 
@@ -3853,15 +5068,61 @@ fn main() -> Res<()> {
     let mut dec = Decryptor::<W>::new(arena, &ex.compute, lay, 4, KMAX)?;
     dec.load_secret(&ex.compute, &sec)?;
 
-    // Public KeyGroups for server Eng
+    // Public KeyGroups for server Eng (single-step + hoisted multi-step groups!)
     let relin_g = KeyGroup::new(arena, &ex.compute, n, &[keys.relin()?], ex.ks.stage_ptrs())?;
     let conj_g = KeyGroup::new(arena, &ex.compute, n, &[keys.conj()?], ex.ks.stage_ptrs())?;
     let mut rot_g = BTreeMap::new();
     for &step in &steps {
         rot_g.insert(step, KeyGroup::new(arena, &ex.compute, n, &[keys.rot(step)?], ex.ks.stage_ptrs())?);
     }
+    let pub_tbl = PublicTables::new(cos_128, sin_128, ft_vgain);
+    let mut hoist_g: HashMap<String, KeyGroup<'static>> = HashMap::new();
+    {
+        let mut add_hg = |name: &str, hsteps: &[i64]| -> Res<()> {
+            let mut ks_vec: Vec<&dyn pc_gpu::ks::KsKeyRef> = Vec::with_capacity(hsteps.len());
+            for &st in hsteps {
+                let r = st.rem_euclid(SLOTS as i64);
+                if r != 0 { ks_vec.push(keys.rot(r)?); }
+            }
+            if !ks_vec.is_empty() {
+                hoist_g.insert(name.to_string(), KeyGroup::new(arena, &ex.compute, n, &ks_vec, ex.ks.stage_ptrs())?);
+            }
+            Ok(())
+        };
+        add_hg("d10", &[-1022, 2, -2046])?;
+        add_hg("fdft", &[2048, 4096, 6144])?;
+        add_hg("rope", &[128, -128])?;
+        add_hg("gv_kh", &[1, 2, 3, 4, 5, 6, 7])?;
+        add_hg("gv1", &[768, 256, 1024])?;
+        add_hg("gv_krot", &[16, 32, 48, 64, 80, 96, 112])?;
+        add_hg("gv3a", &[240, 480, 720])?;
+        add_hg("gv_rlo", &[1984, 16256, 18240])?;
+        add_hg("gv_rhi", &[7936, 3584, 11520])?;
+        let collect_tr = |src_of_dst: &[usize; 128], extra: i64, is_rev: bool| -> Vec<i64> {
+            let mut set = BTreeSet::new();
+            for (dst, &src) in src_of_dst.iter().enumerate() {
+                let sh = if is_rev {
+                    (256 * (src as i64 - dst as i64) + extra).rem_euclid(SLOTS as i64)
+                } else {
+                    (256 * (src as i64 - dst as i64) - extra).rem_euclid(SLOTS as i64)
+                };
+                if sh != 0 { set.insert(sh); }
+            }
+            set.into_iter().collect()
+        };
+        add_hg("s1", &collect_tr(&pub_tbl.s1_src, 0, false))?;
+        add_hg("s2", &collect_tr(&pub_tbl.s2_src, 0, false))?;
+        add_hg("s3", &collect_tr(&pub_tbl.s3_src, OFFSET, false))?;
+        add_hg("r3", &collect_tr(&pub_tbl.s3_inv, OFFSET, true))?;
+        add_hg("r2", &collect_tr(&pub_tbl.s2_inv, 0, false))?;
+        add_hg("r1", &collect_tr(&pub_tbl.s1_inv, 0, false))?;
+    }
 
     let route = plan.build(arena, &dev, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs())?;
+    let packed_stc = match &packed_stc_plan {
+        Some(psp) => Some(psp.build_dev(arena, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs(), KMAX, lt_grp, ks_src, lt_regen)?),
+        None => None,
+    };
     let lt = Box::leak(Box::new(pc_cuda::blas::Lt::new(&dev)?));
     let mut cc = Ccmm::<W>::new(arena, &dev, &ex.compute, &ctx, &lt.inner, ccfg, &ckeys)?;
     cc.autotune(&dev, &ex.compute)?;
@@ -3889,6 +5150,12 @@ fn main() -> Res<()> {
         let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut work };
         ccmm::split_nf(&mut cx, &route, &st_sb, &mut dummy_ct)?
     };
+    let nf_split_rd3 = {
+        let msgs = vec![enc_client.encode_slots(&vec![Complex::new(0.0, 0.0); SLOTS], SLOTS, op_top, Payload::Complex, nf_ref)?];
+        encr.encrypt_sk(&ctx, &ex.compute, &sec, &msgs, a_meta, &mut dummy_ct, &mut prng)?;
+        let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut work };
+        ccmm::split_nf(&mut cx, &route, st_cf[3].as_ref().unwrap(), &mut dummy_ct)?
+    };
 
     // Allocate WorkBufs + PtCache before arena.freeze()!
     let mk_ct = |k: usize| -> Res<Ct<'static, W>> { Ok(Ct::new(CtMeta::new(0, 1), CtBuf::<Compute, W>::new(arena, "pf.cts", lay, k)?)) };
@@ -3901,24 +5168,25 @@ fn main() -> Res<()> {
         k_perm: mk_ct(8)?, v_perm: mk_ct(8)?, pv_perm: mk_ct(8)?, o_out: mk_ct(8)?,
         q_16: mk_ct(16)?, k_16: mk_ct(16)?, v_16: mk_ct(16)?, e_16: mk_ct(16)?, p_16: mk_ct(16)?,
         outs16: mk_vec(NBIG, 1)?,
+        sb_k8: mk_ct(8)?,
         gu_cts: mk_vec(7, 8)?, gu_bos0: mk_ct(8)?, gu_t10: mk_ct(8)?, sw_real: mk_vec(7, 8)?, sw_in: mk_vec(4, 8)?,
         gv_k: mk_vec(16, 1)?, gv_v: mk_vec(32, 1)?,
-        t1: mk_vec(20, 1)?, t8: mk_vec(18, 8)?, t16: mk_vec(17, 16)?,
+        t1: mk_vec(20, 1)?, t8: mk_vec(18, 8)?, t16: mk_vec(20, 16)?,
     };
     arena.freeze();
 
     let mut eng = Eng {
-        ctx, ex, sh, kplans, ops, work, route, cc, cf_h,
+        ctx, ex, sh, kplans, ops, work, route, packed_stc, cc, cf_h,
         enc: Encoder::new(&chain), pt_ct, pt_slab, pt_cursor: 0, pt_cache: HashMap::new(),
-        mono, relin_g, conj_g, rot_g, st_sb, st_cf, cf_out_lv, nf_ref, nf_split, c_unit: 1.0, lift_cf_scale: [1.0; 4],
-        op_lv, bottom_lv, lay, pub_tbl: PublicTables::new(cos_128, sin_128, ft_vgain),
-        cf_rd: 3, cf_lift_cf: 10, cb,
+        mono, relin_g, conj_g, rot_g, hoist_g, st_sb, st_cf, cf_out_lv, cf_out_lv_2048, nf_ref, nf_split, nf_split_rd3,
+        c_unit: 1.0, c_unit_rd3: 1.0, lift_cf_scale: [1.0; 4], lift_cf_scale_2048: [1.0; 4],
+        op_lv, bottom_lv, lay, pub_tbl,
+        cf_rd: 3, cf_lift_cf: 10, cb, use_stc2048, qkv_rd, gu_rd31, gu_rd15, od_rd, l31_fast, ks_src, cf_slot,
     };
 
-    // === One-time offline public chain constant calibration for `lift_from_cf(rd)` (public ramp, ZERO user data!) ===
+    // === One-time offline public chain constant calibration for lift_from_cf_2048 / lift_from_cf (public ramp, ZERO user data!) ===
     let mut layer_io_meta = CtMeta::new(0, 1);
-    let od_rd_cal: u32 = if cb == 5 { 0 } else { 1 };
-    {
+    if !use_stc2048 {
         let m_unit = 2.0f64.powf(44.0);
         let sf1 = eng.ctx.scale.sf(1)?;
         let v_pub: Vec<Complex> = (0..SLOTS).map(|j| Complex::new(0.5 * ((j as f64 / SLOTS as f64) - 0.5) + 0.5, 0.25 * (((j * 7) % SLOTS) as f64 / SLOTS as f64 - 0.5))).collect();
@@ -3931,7 +5199,7 @@ fn main() -> Res<()> {
             encr.encrypt_sk(&eng.ctx, &eng.ex.compute, &sec, &msgs_1, m1, &mut wb.t1[0], &mut prng)?;
             ntt::inverse(&eng.ctx, &eng.ex.compute, &mut wb.t1[0].buf, Span::Q { top: 1 }, Parts::Both)?;
             let _ = eng.lift_from_cf(&mut wb.t1[0], rd, eng.cf_lift_cf)?;
-            if rd == od_rd_cal {
+            if rd == od_rd {
                 let t_rd = wb.t1[0].top(eng.ctx.shape)?;
                 let pt_m = PtMeta { level: wb.t1[0].meta.level, deg: 1, nf: eng.ctx.scale.sf(t_rd as i32)?, tag: Default::default() };
                 let mm = eng.sh.mult_pt(&wb.t1[0].meta, &pt_m)?.out;
@@ -3950,6 +5218,66 @@ fn main() -> Res<()> {
             eng.lift_cf_scale[rd as usize] = lsc;
             println!("  [cal-lift-cf] rd={rd} land=({},top={:?},nf=2^{:.2}) -> lift_cf_scale={lsc:.8e} (2^{:.4}) rel_rms={:.3e} max={:.3e}",
                      wb.t1[0].meta.level, wb.t1[0].top(eng.ctx.shape), wb.t1[0].meta.nf.log2(), lsc.abs().log2(), (e2 / r2).sqrt(), mx);
+        }
+    } else {
+        // Exact 16-coset verification & calibration of StC_2048 (skip_mask=4) + fused_d10_orbits_unpack!
+        let m_unit = 2.0f64.powf(47.0);
+        let top14 = 14usize;
+        let lv14 = pc_shadow::meta::level_from_top_limb(eng.ctx.shape, top14 as u32)?;
+        let sf14 = eng.ctx.scale.sf(top14 as i32)?;
+        let mut m14 = CtMeta::new(lv14, 1).with_nf(sf14); m14.slots = SLOTS as u32;
+        let mut v_pub = vec![Complex::new(0.0, 0.0); SLOTS];
+        let mut want = vec![Complex::new(0.0, 0.0); SLOTS];
+        for c in 0..T_COS {
+            for j in 0..H_SUB {
+                let re = 0.25 * (((c * 37 + j * 13) % 997) as f64 / 997.0 - 0.5) + 0.1 * ((c as f64) / 16.0);
+                let im = 0.25 * (((c * 53 + j * 29) % 991) as f64 / 991.0 - 0.5) - 0.08 * ((j as f64) / 2048.0);
+                let z = Complex::new(re, im);
+                v_pub[c * H_SUB + j] = z;
+                let zc = Complex::new(z.re, -z.im);
+                want[c * H_SUB + j] = z * eng.pub_tbl.unpack_alpha[j] + zc * eng.pub_tbl.unpack_beta[j];
+            }
+        }
+        let msgs_14 = vec![enc_client.encode_slots(&v_pub, SLOTS, top14, Payload::Complex, sf14)?];
+        wb.t1[1].buf.k = 1;
+        encr.encrypt_sk(&eng.ctx, &eng.ex.compute, &sec, &msgs_14, m14, &mut wb.t1[1], &mut prng)?;
+        let perm_nat = eng.pub_tbl.cos_perm_nat;
+        let s_in_cal = {
+            let (s02, s2rest) = wb.t1.split_at_mut(2);
+            let (s2, stmp) = s2rest.split_at_mut(1);
+            eng.fwd_16dft_to_cf(&s02[1], &mut s2[0], m_unit, &perm_nat, "nat2048", false, &mut stmp[..8])?
+        };
+        for rd in [0u32, 1, 2, 3] {
+            {
+                let (s0, s1rest) = wb.t1.split_at_mut(1);
+                eng.copy(&s1rest[1], &mut s0[0])?;
+            }
+            let _ = eng.lift_from_cf_2048(&mut wb.t1[0], rd)?;
+            {
+                let (s0, s1rest) = wb.t1.split_at_mut(1);
+                let (s1, s2rest) = s1rest.split_at_mut(1);
+                let (_, stmp) = s2rest.split_at_mut(1);
+                eng.unpack_cf_active(&s0[0], &mut s1[0], 1.0, true, 1.0, 1.0, &mut stmp[..5])?;
+            }
+            if rd == od_rd {
+                layer_io_meta = wb.t1[1].meta;
+                layer_io_meta.slots = SLOTS as u32;
+                println!("  [cal-layer-io] Continuous 32L StC_2048 (level, top, nf) invariant = ({}, {:?}, 2^{:.4})",
+                         layer_io_meta.level, pc_shadow::meta::top_limb(eng.ctx.shape, layer_io_meta.level), layer_io_meta.nf.log2());
+            }
+            let d1 = dec.decrypt_slots(&eng.ctx, &eng.ex.compute, &enc_client, &wb.t1[1], Payload::Complex, Which::Dense)?;
+            let (mut gw, mut ww) = (0.0, 0.0);
+            for (g, w) in d1[0].iter().zip(&want) { gw += g.re * w.re + g.im * w.im; ww += w.re * w.re + w.im * w.im; }
+            let cg = gw / ww;
+            let (mut e2, mut r2, mut mx) = (0.0, 0.0, 0.0f64);
+            for (g, w) in d1[0].iter().zip(&want) { let dd = *g * (1.0 / cg) - *w; e2 += dd.re * dd.re + dd.im * dd.im; r2 += w.re * w.re + w.im * w.im; mx = mx.max(dd.abs()); }
+            let rr = (e2 / r2).sqrt();
+            let lsc = cg / s_in_cal;
+            eng.lift_cf_scale_2048[rd as usize] = lsc;
+            println!("  [cal-lift-2048] rd={rd} s1_land=({},top={:?}) out=({},top={:?},nf=2^{:.2}) -> scale={lsc:.8e} (2^{:.4}) rel_rms={rr:.3e} max={mx:.3e}",
+                     wb.t1[0].meta.level, wb.t1[0].top(eng.ctx.shape),
+                     wb.t1[1].meta.level, wb.t1[1].top(eng.ctx.shape), wb.t1[1].meta.nf.log2(), lsc.abs().log2());
+            assert!(rr < 6e-3, "StC_2048 + fused_d10 calibration failed at rd={rd}: rel_rms={rr:.3e}");
         }
     }
 
@@ -3974,24 +5302,125 @@ fn main() -> Res<()> {
         encr.encrypt_sk(&eng.ctx, &eng.ex.compute, &sec, &msgs_a, a_meta, &mut wb.q_16, &mut prng)?;
         encr.encrypt_sk(&eng.ctx, &eng.ex.compute, &sec, &msgs_b, a_meta, &mut wb.k_16, &mut prng)?;
         let f_probe = 4096.0f64;
-        let _ = eng.enc_ccmm_and_sincboot(&wb.q_16, &wb.k_16, true, f_probe, f_probe, &mut wb.outs16, &mut wb.t16)?;
-        let d0 = dec.decrypt_slots(&eng.ctx, &eng.ex.compute, &enc_client, &wb.outs16[0], Payload::Complex, Which::Dense)?;
-        let mut acc = 0.0f64;
-        let mut off_acc = 0.0f64;
-        for r in 0..8 {
-            let (_, sl0) = sinc_slot(r, r, 0);
-            let (_, sl1) = sinc_slot(r, r, 16);
-            acc += 0.5 * (d0[0][sl0].re + d0[0][sl1].re);
-            let (_, slo0) = sinc_slot(r, (r + 1) % 8, 0);
-            let (_, slo1) = sinc_slot(r, (r + 1) % 8, 16);
-            off_acc = off_acc.max(0.5 * (d0[0][slo0] + d0[0][slo1]).abs());
+        for cal_rd in [0u32, 3u32] {
+            if cal_rd == 3 && eng.packed_stc.is_none() {
+                eng.c_unit_rd3 = eng.c_unit;
+                continue;
+            }
+            let _ = eng.enc_ccmm_and_sincboot(&wb.q_16, &wb.k_16, true, f_probe, f_probe, cal_rd, &mut wb.outs16, &mut wb.sb_k8, &mut wb.t16)?;
+            let d0 = dec.decrypt_slots(&eng.ctx, &eng.ex.compute, &enc_client, &wb.sb_k8, Payload::Complex, Which::Dense)?;
+            let mut acc = 0.0f64;
+            let mut off_acc = 0.0f64;
+            for r in 0..8 {
+                let (_, sl0) = sinc_slot(r, r, 0);
+                let (_, sl1) = sinc_slot(r, r, 16);
+                acc += 0.5 * (d0[0][sl0].re + d0[0][sl1].re);
+                let (_, slo0) = sinc_slot(r, (r + 1) % 8, 0);
+                let (_, slo1) = sinc_slot(r, (r + 1) % 8, 16);
+                off_acc = off_acc.max(0.5 * (d0[0][slo0] + d0[0][slo1]).abs());
+            }
+            let diag = acc / 8.0;
+            let cu = diag / (f_probe * f_probe);
+            let snr = diag / off_acc.max(1e-12);
+            assert!(cu > 0.0 && snr > 10_000.0, "cal c_unit(rd={cal_rd}) failed: cu={cu:.3e} snr={snr:.0}");
+            if cal_rd == 0 {
+                eng.c_unit = cu;
+                println!("[prefill32] Setup done ({:.1}s, {} rot keys, arena {:.2}/{:.2} GB) | calibrated public c_unit(rd=0) = {:.6e} (snr={:.0})",
+                         t_start.elapsed().as_secs_f64(), tk.keys,
+                         arena.used_bytes() as f64 / 1e9, arena.capacity() as f64 / 1e9, cu, snr);
+            } else {
+                eng.c_unit_rd3 = cu;
+                println!("  [cal-c-unit-rd3] PVM SinCBoot(rd=3) land=({},top={:?}) c_unit_rd3 = {:.6e} (snr={:.0})",
+                         wb.sb_k8.meta.level, wb.sb_k8.top(eng.ctx.shape), cu, snr);
+            }
         }
-        let diag = acc / 8.0;
-        eng.c_unit = diag / (f_probe * f_probe);
-        assert!(eng.c_unit > 0.0 && diag / off_acc.max(1e-12) > 10_000.0);
-        println!("[prefill32] Setup done ({:.1}s, {} rot keys, arena {:.2}/{:.2} GB) | calibrated public c_unit = {:.6e} (snr={:.0})",
-                 t_start.elapsed().as_secs_f64(), tk.keys,
-                 arena.used_bytes() as f64 / 1e9, arena.capacity() as f64 / 1e9, eng.c_unit, diag / off_acc.max(1e-12));
+    }
+
+    if mode == "bench_lift" {
+        println!("\n=== BENCH_LIFT: Sub-stage micro-profile of K=16 & K=8 lift_from_cf_2048 + fused_d10 + SinCBoot (k=8 vs 8xk=1) ===");
+        let sf1 = eng.ctx.scale.sf(1)?;
+        let mut m1 = CtMeta::new(bottom_lv, 1).with_nf(sf1);
+        m1.slots = SLOTS as u32;
+        for bsz in [16usize, 8usize] {
+            for rd in [0u32, 1, 2, 3] {
+                for it in 0..4usize {
+                    wb.t16[0].buf.k = bsz;
+                    wb.t16[0].meta = m1;
+                    eng.sync()?;
+                    let t0 = Instant::now();
+                    ntt::forward(&eng.ctx, &eng.ex.compute, &mut wb.t16[0].buf, Span::Q { top: 1 }, Parts::Both)?;
+                    let st_cf_r = eng.st_cf[rd as usize].as_ref().unwrap().clone();
+                    let out_lv = eng.cf_out_lv_2048[rd as usize];
+                    let mut cx = BtsCx { ctx: &eng.ctx, ex: &mut eng.ex, sh: &eng.sh, ks: &eng.kplans, ops: &mut eng.ops, work: &mut eng.work };
+                    let mut call = BtsCall::resume(StagedRef::StcFirst(&eng.route), st_cf_r, Phase::Split, CallOpts { prescaled: true, own_cf: false });
+                    call.run_to(&mut cx, std::slice::from_mut(&mut wb.t16[0]), Phase::Raised)?;
+                    cx.ex.compute.sync()?;
+                    let t_raise = t0.elapsed().as_secs_f64() * 1e3;
+                    let n_cts_st = if rd >= 1 && cts_alt > 0 { cts_alt } else { cb } as usize;
+                    call.run_to(&mut cx, std::slice::from_mut(&mut wb.t16[0]), Phase::Cts(n_cts_st))?;
+                    cx.ex.compute.sync()?;
+                    let t_cts = t0.elapsed().as_secs_f64() * 1e3;
+                    call.run_to(&mut cx, std::slice::from_mut(&mut wb.t16[0]), Phase::EvalMod)?;
+                    cx.ex.compute.sync()?;
+                    let t_em = t0.elapsed().as_secs_f64() * 1e3;
+                    call.run_to(&mut cx, std::slice::from_mut(&mut wb.t16[0]), Phase::Done)?;
+                    cx.ops.realize(&eng.ctx, cx.ex, &eng.sh, std::slice::from_mut(&mut wb.t16[0]))?;
+                    cx.ex.compute.sync()?;
+                    let t_half = t0.elapsed().as_secs_f64() * 1e3;
+                    if let Some(ref pstc) = eng.packed_stc {
+                        let st4 = &pstc.cf[rd as usize];
+                        let k = wb.t16[0].k();
+                        for st in st4 { st.run(&mut cx, &mut wb.t16[0].buf, k, eng.ks_src)?; }
+                        wb.t16[0].meta = CtMeta::new(out_lv, 1).with_nf(eng.ctx.scale.sf(14)?);
+                        wb.t16[0].meta.slots = SLOTS as u32;
+                    } else {
+                        let spec = StcHigh { slots: SLOTS as u32, out_level: out_lv, factor: 1.0, skip_mask: 4, nf_ref: 0.0 };
+                        pc_gpu::bts::Staged::stc_high(&eng.route, &mut cx, std::slice::from_mut(&mut wb.t16[0]), &spec)?;
+                    }
+                    cx.ex.compute.sync()?;
+                    let t_stc = t0.elapsed().as_secs_f64() * 1e3;
+                    {
+                        let (s0, s1rest) = wb.t16.split_at_mut(1);
+                        let (s1, stmp) = s1rest.split_at_mut(1);
+                        eng.unpack_cf_active(&s0[0], &mut s1[0], 1.0, true, 1.0, 1.0, &mut stmp[..5])?;
+                    }
+                    eng.sync()?;
+                    let t_all = t0.elapsed().as_secs_f64() * 1e3;
+                    if it == 3 {
+                        println!("  [K={bsz:2} rd={rd}] TOTAL={t_all:6.1} ms ({:5.2} ms/Ct) | raise={t_raise:4.1} cts={:5.1} em={:5.1} out={:4.1} stc2048={:5.1} upk={:4.1}",
+                                 t_all / bsz as f64, t_cts - t_raise, t_em - t_cts, t_half - t_em, t_stc - t_half, t_all - t_stc);
+                    }
+                }
+            }
+        }
+        // Benchmark SinCBoot: stock 1xk=8 vs Packed SinCBoot 1xk=8 (CCMM split is at limb 2!)
+        let split_lv = pc_shadow::meta::level_from_top_limb(eng.ctx.shape, 2)?;
+        let split_meta = CtMeta::new(split_lv, 2).with_nf(eng.nf_split);
+        for it in 0..3usize {
+            wb.t8[0].buf.k = 8; wb.t8[0].meta = split_meta;
+            eng.sync()?;
+            let t1 = Instant::now();
+            if let Some(ref pstc) = eng.packed_stc {
+                let mut cx = BtsCx { ctx: &eng.ctx, ex: &mut eng.ex, sh: &eng.sh, ks: &eng.kplans, ops: &mut eng.ops, work: &mut eng.work };
+                let cts = std::slice::from_mut(&mut wb.t8[0]);
+                ccmm::enter_split(&mut cx, &eng.route, cts, eng.nf_split)?;
+                let mut call = BtsCall::resume(StagedRef::StcFirst(&eng.route), eng.st_sb.clone(), Phase::Split, CallOpts::default());
+                call.at_split(&mut cx, cts)?;
+                call.run_to(&mut cx, cts, Phase::Done)?;
+                cx.ops.realize(&eng.ctx, cx.ex, &eng.sh, cts)?;
+                pstc.sb[0].run(&mut cx, &mut cts[0].buf, 8, eng.ks_src)?;
+                pstc.sb[1].run(&mut cx, &mut cts[0].buf, 8, eng.ks_src)?;
+            } else {
+                let mut cx = BtsCx { ctx: &eng.ctx, ex: &mut eng.ex, sh: &eng.sh, ks: &eng.kplans, ops: &mut eng.ops, work: &mut eng.work };
+                ccmm::sinc_boot(&mut cx, &eng.route, &eng.st_sb, std::slice::from_mut(&mut wb.t8[0]), eng.nf_split)?;
+            }
+            eng.sync()?;
+            let t_1x8 = t1.elapsed().as_secs_f64() * 1e3;
+            if it == 2 {
+                println!("  [SinCBoot packed={}] 1xk=8 = {t_1x8:6.1} ms", eng.packed_stc.is_some());
+            }
+        }
+        return Ok(());
     }
 
     if mode == "diag_lift" {
@@ -4085,7 +5514,7 @@ fn main() -> Res<()> {
         let x_out_ref = load_f32(&l1_dir.join("x_out.f32"))?;
         let kr_ref = load_f32(&l1_dir.join("kr.f32"))?;
         let vh_ref = load_f32(&l1_dir.join("vh.f32"))?;
-        let lo = LayerOrbits::load(orbits_dir, 1, &manifest)?;
+        let lo = LayerOrbits::load(orbits_dir, 1, &manifest, on_gpu)?;
         let calib = LayerCalib::from_json(&scan, &polys, dproj.as_ref(), 1, sm_n_sq);
 
         // Client encrypts X_in [128, 4096] into 8 complex cts at exact continuous D rd=3 (level, nf) invariant!
@@ -4343,7 +5772,7 @@ fn main() -> Res<()> {
             });
             for h in hosts {
                 let l = h.layer;
-                layers.push(h.upload());
+                layers.push(h.upload(on_gpu));
                 calibs.push(LayerCalib::from_json(&scan, &polys, dproj.as_ref(), l, sm_n_sq));
             }
         }
@@ -4355,7 +5784,7 @@ fn main() -> Res<()> {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let lm_blocks: Vec<OrbitsBlock> = lm_hosts.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3)).collect();
+        let lm_blocks: Vec<OrbitsBlock> = lm_hosts.into_iter().map(|x| OrbitsBlock::from_host(x.0, x.1, x.2, x.3, on_gpu)).collect();
         let fn_rng = polys["final_norm_var_range"].as_array().ok_or("missing final_norm_var_range")?;
         let fn_vlo = fn_rng[0].as_f64().unwrap();
         let fn_vhi = fn_rng[1].as_f64().unwrap();
@@ -4849,7 +6278,13 @@ fn main() -> Res<()> {
             "num_layers": 32,
             "secret_on_server": false,
             "zero_shortcuts": true,
-            "scheme": { "ring": "n32sph", "cf_dnum": 2, "orbits": [4096, 1, 1], "rd_max": 3, "cb": cb, "grp": 1, "sm_n_sq": sm_n_sq },
+            "scheme": {
+                "ring": "n32sph", "cf_dnum": 2, "orbits": [4096, 1, 1], "rd_max": 3, "cb": cb,
+                "lt_grp": lt_grp, "merge_s2d": merge_s2d, "stc2048": use_stc2048,
+                "pinned_weights": pinned_weights, "l31_fast": l31_fast,
+                "rds": { "qkv": qkv_rd, "gu31": gu_rd31, "gu15": gu_rd15, "od": od_rd },
+                "sm_n_sq": sm_n_sq,
+            },
             "prompts": results_map,
         });
         fs::write(&out_json, serde_json::to_string_pretty(&receipt)?)?;

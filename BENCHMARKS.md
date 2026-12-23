@@ -90,34 +90,35 @@ An initial `9,600`-token sweep under the default Chebyshev table (`z ∈ [-15.7,
 
 ---
 
-## 6. Continuous 32-Layer Zero-Shortcut Batched 128-Token Prefill & Joint `128 → 32` (`src/prefill/`)
+## 6. Continuous 32-Layer Zero-Shortcut Batched 128-Token Prefill & Single-Process Joint `128 → 32` (`src/prefill/`)
 
-Executed live on 1× NVIDIA B200 under one shared client `SecretKey` (`secret_on_server = false`, zero plaintext stand-ins, zero mid-layer or handoff decrypts, `0` client rounds during generation):
+Executed live on 1× NVIDIA B200 under one shared client `SecretKey` (`secret_on_server = false`, zero plaintext stand-ins, zero mid-layer or handoff decrypts, `0` client rounds during generation).
 
-### 6.1 32-Layer Batched 128-Token Prefill Breakdown (Mean Across `wiki`, `chat`, `code`)
+### 6.1 32-Layer Batched 128-Token Prefill Breakdown (M2 Baseline vs. M4 Optimized on 1× B200)
 
-| Stage (Summed Over All 32 Layers) | Latency (s) | Share of 32L |
-|---|---:|---:|
-| `RMSNorm 1 + 2` (64 batched norms) | `1.904 s` | `2.8%` |
-| `CF Linear Bridges` (`Orbits(4096,1,1)`, `d_num = 2`, INT8 Tensor Core) | `7.372 s` | `10.8%` |
-| `Ring-Embedding Lifts` (`K = 16`, `cb = 4`) | `34.778 s` | `50.8%` |
-| `RoPE + Extract + CCMM QK^T` | `7.829 s` | `11.4%` |
-| `Causal Softmax` (`deg-7 exp` + squaring + Newton inv) | `3.242 s` | `4.7%` |
-| `CCMM PV + Recombine` | `5.798 s` | `8.5%` |
-| `SwiGLU` (BOS-isolated encrypted MLP) | `2.620 s` | `3.8%` |
-| `GV KV-Cache Export` (`1,536` encrypted pages) | `4.868 s` | `7.1%` |
-| **Subtotal: 32 Transformer Layers** | **`68.410 s`** | **`100.0%`** |
-| `+ Final RMSNorm` (`0.018 s`) + `128K LM Head` (`0.508 s`) + `128-tok Embed` (`1.089 s`) | **`70.025 s` GPU compute** (`138.2 GiB` peak VRAM) | `1.24×` vs `86.7 s` seq. |
+| Stage (Summed Over All 32 Layers) | M2 Baseline (`cb=4`) | **M4 Optimized (`cb=5`, `ntt4096_smem`)** | Speedup |
+|---|---:|---:|---:|
+| `RMSNorm 1 + 2` (64 batched norms) | `1.904 s` | **`1.428 s`** | `1.33×` |
+| `CF Linear Bridges` (`Orbits(4096,1,1)`, `d_num = 2`, INT8 Tensor Core) | `7.372 s` | **`6.046 s`** | `1.22×` |
+| `Ring-Embedding Lifts` (`K = 16`; `Lift_GU` `21.99 s → 12.59 s`) | `34.778 s` | **`20.310 s`** | **`1.71×`** |
+| `RoPE + Extract + CCMM QK^T` | `7.829 s` | **`6.150 s`** | `1.27×` |
+| `Causal Softmax` (`deg-7 exp` + `sm_n_sq = 3`) | `3.242 s` | **`2.184 s`** | `1.48×` |
+| `CCMM PV + Recombine` (`SinCBoot(rd=3)` + radix-4) | `5.798 s` | **`3.409 s`** | `1.70×` |
+| `SwiGLU` (BOS-isolated + Layer-31 tok#128-only fast path) | `2.620 s` | **`2.138 s`** | `1.23×` |
+| `GV KV-Cache Export` (`1,536` pages, batched joint K+V) | `4.868 s` | **`3.759 s`** | `1.29×` |
+| **Subtotal: 32 Transformer Layers** | `68.410 s` | **`45.423 s`** | **`1.51×`** |
+| `+ Final RMSNorm` (`0.012 s`) + `128K LM Head` (`0.332 s`) + `V2 pack` (`0.008 s`) | `68.936 s` | **`45.775 s`** | **`1.51×`** |
+| `+ 128-Token Encrypted Embedding Lookup` (`1.089 s`) | `70.025 s` | **`46.863 s` E2E** (`143.65 GiB` peak VRAM) | **`1.49×` (`1.85×` vs seq.)** |
 
-### 6.2 Joint `128-in (Batched Prefill) + 32-out (Non-Interactive Decode)` Live B200 Receipts
+### 6.2 Milestone 4 Single-Process In-VRAM Joint `128-in + 32-out` Live B200 Receipts (`0` Disk I/O)
 
-| Prompt (`128 → 32`) | Tok #129 KL (FP32 / BF16) | Exact Prefix vs FP32 / BF16 | Compute Total (Embed + 32L + KV-Lift + 32-Out) | Wall (excl. / incl. disk) | Decode ms/tok (`tok/s`) | Compact Wire (`worst_bit_err` / decrypt) |
-|---|---:|---|---:|---:|---:|---|
-| **`wiki`** | `7.17e-5` / `7.50e-5` | **`32 / 32` (100%)** / **`32 / 32`** | `106.29 s` | `109.38 s` / `110.94 s` | `945.18` (`1.058`) | `1.75 MiB` (`0.0114` / `7.58 ms`) |
-| **`code`** | `1.45e-6` / `1.16e-6` | **`32 / 32` (100%)** / **`32 / 32`** | `106.25 s` | `109.42 s` / `111.03 s` | `944.98` (`1.058`) | `1.75 MiB` (`0.0114` / `7.57 ms`) |
-| **`chat`** | `8.33e-3` / `7.85e-3` | `7 / 18` / `7 / 15` *(fluent paraphrase to `<\|eot_id\|>`)* | `106.28 s` | `109.40 s` / `111.01 s` | `945.13` (`1.058`) | `1.75 MiB` (`0.0127` / `7.63 ms`) |
+| Prompt (`128 → 32`) | Exact Prefix vs BF16 / FP32 | Prefill E2E (`Embed + 32L + LM`) | Batched K-Lifts + D2D Inject | 32-Tok Decode (`ms/tok`) | **Single-Process Joint Total** | Compact Wire (`worst_bit_err` / decrypt) |
+|---|---|---:|---:|---:|---:|---|
+| **`wiki`** | **`32 / 32`** / **`32 / 32`** | `46.87 s` | `4.07 s` + **`7.08 ms`** | `29.69 s` (`948.6`) | **`80.64 s`** | `1.75 MiB` (`0.0113` / `4.30 ms`) |
+| **`code`** | **`32 / 32`** / **`32 / 32`** | `46.86 s` | `4.07 s` + **`7.04 ms`** | `29.68 s` (`948.5`) | **`80.64 s`** | `1.75 MiB` (`0.0115` / `4.39 ms`) |
+| **`chat`** | **`15 / 15`** (100% to `<\|eot_id\|>`) / `10 / 18` | `46.86 s` | `4.07 s` + **`7.08 ms`** | `29.70 s` (`948.7`) | **`80.65 s`** | `1.75 MiB` (`0.0121` / `4.40 ms`) |
 
-- **Homomorphic KV handoff:** `7.08 s` mean (`504` homomorphic K-page lifts + `1,000` zero-lift V-page conversions; `0` decrypts); initial `argmax0 = 267.8 ms`; `0 / 1,632` compact LWE bit errors across all 96 generated tokens.
+- **Combined parity:** **`79 / 79` (`100.0%`) verbatim BF16 parity** and **`74 / 82` (`90.2%`) exact FP32 prefix** (Tok #129 `KL`: `6.60×10⁻⁸` to `5.38×10⁻⁴`); single-process VRAM `143.65 GiB` (P1) → `9.91 GiB` (`9.29 GiB` persistent `VramHandoff` slab) → `167.93 GiB` (P2); **`0 / 1,632` compact LWE bit errors** (`4.3–4.4 ms` CPU decrypt). *(Prior M3 two-process baseline: `106.28 s` compute / `110.99 s` incl. `4.99 GB` disk I/O, `71/82` FP32 prefix.)*
 
 ---
 
@@ -139,4 +140,4 @@ Executed live on 1× NVIDIA B200 under one shared client `SecretKey` (`secret_on
 | **Nyx `v1`** | `128 → 32` | **`0`** | `1,128.1` (`0.886`) | `165.57 GiB` | `7.70 GB` | `2.50 MiB / 8.00 MiB` | First 0-round E2E (`472.1 ms` argmax, `T1_GS=1`) |
 | **Nyx `v2`** | `128 → 32` / `655t` | **`0`** | `975.2` (`1.025`) | `167.14 GiB` | `7.70 GB` | `2.50 MiB /` **`57.2 kB`** | `T1_GS=0` + resident argmax lifts + `tv13` + 17-bit LWE |
 | **Nyx `v3` (`nisrvv3`)** | **`128 → 32` / `25.6K`** | **`0`** | **`945.65` (`1.057`)** | **`168.13 GiB`** | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **`k_l = 2` MLUT + `28,643`-node CUDA graph (`268.9 ms`)** |
-| **Nyx Joint (`prefill32` + `v3`)** | **`128 → 32` batched** | **`0`** | **`945.1` (`1.058`)** (`70.0 s` prefill) | `138.2` / `167.9 GiB` | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **32L zero-shortcut batched prefill + zero-decrypt KV handoff** |
+| **Nyx Joint M4 (`prefill32` + `v3`)** | **`128 → 32` single-proc.** | **`0`** | **`948.6` (`1.054`)** (**`46.9 s` prefill, `80.6 s` total**) | `143.7` / `167.9 GiB` | **`7.70 GB`** | `2.50 MiB /` **`57.2 kB`** | **32L `cb=5` batched prefill + `7.07 ms` in-VRAM D2D handoff (`79/79` BF16)** |

@@ -134,10 +134,11 @@ hardware. We make four contributions:
   \code{poly} $\max\Delta=\LargeFhePolyMaxGap$), 100\% compact LWE exactness,
   and outperforms plaintext BF16 in free-running FP64 parity
   (\LargeFrFhePct\% vs.\ \LargeFrBfPct\%). We further integrate continuous
-  32-layer zero-shortcut batched 128-token encrypted prefill (\SI{70.0}{s}
-  compute, \SI{138.2}{GiB} VRAM) with zero-decrypt homomorphic KV-cache
-  handoff directly into \sys's non-interactive decoder (\SI{106.3}{s} joint
-  $128\to 32$ compute, 1.058\tok decode).
+  32-layer zero-shortcut batched 128-token encrypted prefill (\SI{46.9}{s}
+  end-to-end, \SI{143.7}{GiB} VRAM—faster than Perseus's \SI{54.8}{s}) with a
+  single-process in-VRAM homomorphic KV-cache handoff (\SI{7.07}{ms} D2D, zero
+  disk I/O) directly into \sys's non-interactive decoder (\SI{80.6}{s} full
+  joint $128\to 32$, 79/79 verbatim BF16 parity).
 \item \textbf{128-bit security audit and reaction-oracle analysis}
   (\S\ref{sec:security}). Every active evaluation key clears 128-bit security
   under the Homomorphic Encryption Standard / \code{BDGL16} sieving model

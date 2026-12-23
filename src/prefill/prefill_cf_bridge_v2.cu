@@ -152,90 +152,132 @@ struct NttTable {
 struct DevNtt { u32 p, inv_n; u32 *psi_pows, *inv_psi_pows, *w_fwd, *w_inv, *odd_eval; };
 struct Ntt65k { u32 p, inv_n; u32 *psi_pows, *inv_psi_pows, *w_fwd, *w_inv; };
 
+// Bank-conflict-reduced shared-memory index for 4096 u32s (4096 + 128 = 4224 u32 = 16.9 KB!)
+static __device__ __forceinline__ int sm_idx(int i) { return i + (i >> 5); }
+
+// Fast 4-pass Radix-8 4096-pt in-place shared-memory NTT (512 threads = 1 radix-8 butterfly/thread!).
+// Uses the EXACT same bit-reversed DIT twiddle table `wtab` -> bit-for-bit identical to 12-pass radix-2,
+// with 3x fewer __syncthreads() (4 vs 12) and 3x fewer shared-memory round-trips!
+static __device__ __forceinline__ void ntt4096_smem(u32* __restrict__ sh, const u32* __restrict__ wtab, u32 p) {
+    const int tid = threadIdx.x; // 0..511
+    #pragma unroll
+    for (int pass = 0; pass < 4; pass++) {
+        const int s = pass * 3;
+        const int h = 1 << s;            // 1, 8, 64, 512
+        const int j = tid & (h - 1);
+        const int blk = tid >> s;
+        const int base = (blk << (s + 3)) + j;
+
+        u32 a0 = sh[sm_idx(base + 0 * h)];
+        u32 a1 = sh[sm_idx(base + 1 * h)];
+        u32 a2 = sh[sm_idx(base + 2 * h)];
+        u32 a3 = sh[sm_idx(base + 3 * h)];
+        u32 a4 = sh[sm_idx(base + 4 * h)];
+        u32 a5 = sh[sm_idx(base + 5 * h)];
+        u32 a6 = sh[sm_idx(base + 6 * h)];
+        u32 a7 = sh[sm_idx(base + 7 * h)];
+
+        // Stage h
+        {
+            const u32 w1 = wtab[h + j];
+            u32 v;
+            v = mul_m(a1, w1, p); a1 = sub_m(a0, v, p); a0 = add_m(a0, v, p);
+            v = mul_m(a3, w1, p); a3 = sub_m(a2, v, p); a2 = add_m(a2, v, p);
+            v = mul_m(a5, w1, p); a5 = sub_m(a4, v, p); a4 = add_m(a4, v, p);
+            v = mul_m(a7, w1, p); a7 = sub_m(a6, v, p); a6 = add_m(a6, v, p);
+        }
+        // Stage 2h
+        {
+            const u32 w20 = wtab[2 * h + j];
+            const u32 w21 = wtab[2 * h + h + j];
+            u32 v;
+            v = mul_m(a2, w20, p); a2 = sub_m(a0, v, p); a0 = add_m(a0, v, p);
+            v = mul_m(a3, w21, p); a3 = sub_m(a1, v, p); a1 = add_m(a1, v, p);
+            v = mul_m(a6, w20, p); a6 = sub_m(a4, v, p); a4 = add_m(a4, v, p);
+            v = mul_m(a7, w21, p); a7 = sub_m(a5, v, p); a5 = add_m(a5, v, p);
+        }
+        // Stage 4h
+        {
+            const u32 w40 = wtab[4 * h + 0 * h + j];
+            const u32 w41 = wtab[4 * h + 1 * h + j];
+            const u32 w42 = wtab[4 * h + 2 * h + j];
+            const u32 w43 = wtab[4 * h + 3 * h + j];
+            u32 v;
+            v = mul_m(a4, w40, p); a4 = sub_m(a0, v, p); a0 = add_m(a0, v, p);
+            v = mul_m(a5, w41, p); a5 = sub_m(a1, v, p); a1 = add_m(a1, v, p);
+            v = mul_m(a6, w42, p); a6 = sub_m(a2, v, p); a2 = add_m(a2, v, p);
+            v = mul_m(a7, w43, p); a7 = sub_m(a3, v, p); a3 = add_m(a3, v, p);
+        }
+
+        sh[sm_idx(base + 0 * h)] = a0;
+        sh[sm_idx(base + 1 * h)] = a1;
+        sh[sm_idx(base + 2 * h)] = a2;
+        sh[sm_idx(base + 3 * h)] = a3;
+        sh[sm_idx(base + 4 * h)] = a4;
+        sh[sm_idx(base + 5 * h)] = a5;
+        sh[sm_idx(base + 6 * h)] = a6;
+        sh[sm_idx(base + 7 * h)] = a7;
+        __syncthreads();
+    }
+}
+
 __global__ void ntt_batch_kernel(u32* __restrict__ data, int count, int fwd, DevNtt t) {
-    __shared__ u32 sh[D_SUB];
+    __shared__ u32 sh[D_SUB + D_SUB / 32];
     int b = blockIdx.x;
     if (b >= count) return;
     u32* poly = data + size_t(b) * D_SUB;
     u32 p = t.p;
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
         u32 v = poly[i];
         if (fwd) v = mul_m(v, t.psi_pows[i], p);
-        sh[bitrev_d(i, 12)] = v;
+        sh[sm_idx(bitrev_d(i, 12))] = v;
     }
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1);
-            int i = (k - j) * 2 + j;
-            u32 w = fwd ? t.w_fwd[half + j] : t.w_inv[half + j];
-            u32 u = sh[i], v = mul_m(sh[i + half], w, p);
-            sh[i] = add_m(u, v, p);
-            sh[i + half] = sub_m(u, v, p);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 v = sh[i];
+    ntt4096_smem(sh, fwd ? t.w_fwd : t.w_inv, p);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 v = sh[sm_idx(i)];
         if (!fwd) v = mul_m(mul_m(v, t.inv_n, p), t.inv_psi_pows[i], p);
         poly[i] = v;
     }
 }
 
-// Fast fused ModDown-in-NTT-domain by P=U:
-// Given (rA, rB, rU) in NTT domain, computes INTT(rU) -> centered rem mod U -> NTT(rem mod A), NTT(rem mod B0),
-// then outA = (rA - remA) * invU_A (+ c0A_opt), outB = (rB - remB) * invU_B (+ c0B_opt), ALL in NTT domain!
-// Uses ONLY 3 shared-memory NTTs instead of 10!
+// Fast fused ModDown-in-NTT-domain by P=U (Radix-8 NTT + i32 rem_s -> 33KB smem, 3x fewer barriers!):
 __global__ void moddown_ntt_kernel(
     const u32* __restrict__ rA, const u32* __restrict__ rB, const u32* __restrict__ rU,
     const u32* __restrict__ c0A, const u32* __restrict__ c0B,
-    const int* __restrict__ c0_sk_opt, // optional [D_SUB] eval perm for c0 (or nullptr -> identity)
+    const int* __restrict__ c0_sk_opt,
     u32* __restrict__ outA, u32* __restrict__ outB,
     u32 invU_A, u32 invU_B, int count, int n_tok_per_b,
     DevNtt tA, DevNtt tB, DevNtt tU
 ) {
-    __shared__ u32 sh[D_SUB];
-    __shared__ i64 rem_s[D_SUB];
+    __shared__ u32 sh[D_SUB + D_SUB / 32];
+    __shared__ i32 rem_s[D_SUB];
     int idx = blockIdx.x;
     if (idx >= count) return;
     size_t off = size_t(idx) * D_SUB;
 
     // 1. INTT(rU) -> rem_s[0..D_SUB)
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = rU[off + i];
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = rU[off + i];
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tU.w_inv[half + j], CF_U);
-            sh[i] = add_m(u, v, CF_U); sh[i + half] = sub_m(u, v, CF_U);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 coeff = mul_m(mul_m(sh[i], tU.inv_n, CF_U), tU.inv_psi_pows[i], CF_U);
-        rem_s[i] = cent_m(coeff, CF_U);
+    ntt4096_smem(sh, tU.w_inv, CF_U);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 coeff = mul_m(mul_m(sh[sm_idx(i)], tU.inv_n, CF_U), tU.inv_psi_pows[i], CF_U);
+        rem_s[i] = i32(cent_m(coeff, CF_U));
     }
     __syncthreads();
 
     // 2. NTT_A(rem_s) -> outA
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 v = smod_m(rem_s[i], CF_A);
-        sh[bitrev_d(i, 12)] = mul_m(v, tA.psi_pows[i], CF_A);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 v = smod_m(i64(rem_s[i]), CF_A);
+        sh[sm_idx(bitrev_d(i, 12))] = mul_m(v, tA.psi_pows[i], CF_A);
     }
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tA.w_fwd[half + j], CF_A);
-            sh[i] = add_m(u, v, CF_A); sh[i + half] = sub_m(u, v, CF_A);
-        }
-        __syncthreads();
-    }
+    ntt4096_smem(sh, tA.w_fwd, CF_A);
     int b_idx = idx / n_tok_per_b;
     int tok_idx = idx % n_tok_per_b;
     const int* sk_tab = c0_sk_opt ? (c0_sk_opt + b_idx * D_SUB) : nullptr;
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 v = mul_m(sub_m(rA[off + i], sh[i], CF_A), invU_A, CF_A);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 v = mul_m(sub_m(rA[off + i], sh[sm_idx(i)], CF_A), invU_A, CF_A);
         if (c0A) {
             int si = sk_tab ? sk_tab[i] : i;
             size_t c0_off = sk_tab ? (size_t(tok_idx) * D_SUB + si) : (off + si);
@@ -246,21 +288,14 @@ __global__ void moddown_ntt_kernel(
     __syncthreads();
 
     // 3. NTT_B(rem_s) -> outB
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 v = smod_m(rem_s[i], CF_B0);
-        sh[bitrev_d(i, 12)] = mul_m(v, tB.psi_pows[i], CF_B0);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 v = smod_m(i64(rem_s[i]), CF_B0);
+        sh[sm_idx(bitrev_d(i, 12))] = mul_m(v, tB.psi_pows[i], CF_B0);
     }
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tB.w_fwd[half + j], CF_B0);
-            sh[i] = add_m(u, v, CF_B0); sh[i + half] = sub_m(u, v, CF_B0);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        u32 v = mul_m(sub_m(rB[off + i], sh[i], CF_B0), invU_B, CF_B0);
+    ntt4096_smem(sh, tB.w_fwd, CF_B0);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        u32 v = mul_m(sub_m(rB[off + i], sh[sm_idx(i)], CF_B0), invU_B, CF_B0);
         if (c0B) {
             int si = sk_tab ? sk_tab[i] : i;
             size_t c0_off = sk_tab ? (size_t(tok_idx) * D_SUB + si) : (off + si);
@@ -270,105 +305,55 @@ __global__ void moddown_ntt_kernel(
     }
 }
 
-// Fast fused digit decomposition in NTT domain:
-// Given c1A, c1B in NTT domain (count polys), produces:
-//   d0A = c1A (already identical mod A!), d0B = NTT_B(cent_A(INTT_A(c1A))), d0U = NTT_U(cent_A(INTT_A(c1A)))
-//   d1B = c1B (already identical mod B!), d1A = NTT_A(cent_B(INTT_B(c1B))), d1U = NTT_U(cent_B(INTT_B(c1B)))
-// Only 6 shared-memory NTTs per poly, ZERO extra global trips!
+// Fast fused digit decomposition in NTT domain (Radix-8 NTT + i32 sc -> 33KB smem, 3x fewer barriers!):
 __global__ void decomp_ntt_kernel(
     const u32* __restrict__ c1A, const u32* __restrict__ c1B,
     u32* __restrict__ d0B, u32* __restrict__ d0U,
     u32* __restrict__ d1A, u32* __restrict__ d1U,
     int count, DevNtt tA, DevNtt tB, DevNtt tU
 ) {
-    __shared__ u32 sh[D_SUB];
-    __shared__ i64 sc[D_SUB];
+    __shared__ u32 sh[D_SUB + D_SUB / 32];
+    __shared__ i32 sc[D_SUB];
     int idx = blockIdx.x;
     if (idx >= count) return;
     size_t off = size_t(idx) * D_SUB;
 
     // --- Part 0: INTT_A(c1A) -> sc -> NTT_B(d0B), NTT_U(d0U) ---
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = c1A[off + i];
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = c1A[off + i];
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tA.w_inv[half + j], CF_A);
-            sh[i] = add_m(u, v, CF_A); sh[i + half] = sub_m(u, v, CF_A);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        sc[i] = cent_m(mul_m(mul_m(sh[i], tA.inv_n, CF_A), tA.inv_psi_pows[i], CF_A), CF_A);
+    ntt4096_smem(sh, tA.w_inv, CF_A);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        sc[i] = i32(cent_m(mul_m(mul_m(sh[sm_idx(i)], tA.inv_n, CF_A), tA.inv_psi_pows[i], CF_A), CF_A));
     }
     __syncthreads();
-    // NTT_B -> d0B
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = mul_m(smod_m(sc[i], CF_B0), tB.psi_pows[i], CF_B0);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = mul_m(smod_m(i64(sc[i]), CF_B0), tB.psi_pows[i], CF_B0);
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tB.w_fwd[half + j], CF_B0);
-            sh[i] = add_m(u, v, CF_B0); sh[i + half] = sub_m(u, v, CF_B0);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) d0B[off + i] = sh[i];
+    ntt4096_smem(sh, tB.w_fwd, CF_B0);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) d0B[off + i] = sh[sm_idx(i)];
     __syncthreads();
-    // NTT_U -> d0U
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = mul_m(smod_m(sc[i], CF_U), tU.psi_pows[i], CF_U);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = mul_m(smod_m(i64(sc[i]), CF_U), tU.psi_pows[i], CF_U);
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tU.w_fwd[half + j], CF_U);
-            sh[i] = add_m(u, v, CF_U); sh[i + half] = sub_m(u, v, CF_U);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) d0U[off + i] = sh[i];
+    ntt4096_smem(sh, tU.w_fwd, CF_U);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) d0U[off + i] = sh[sm_idx(i)];
     __syncthreads();
 
     // --- Part 1: INTT_B(c1B) -> sc -> NTT_A(d1A), NTT_U(d1U) ---
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = c1B[off + i];
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = c1B[off + i];
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tB.w_inv[half + j], CF_B0);
-            sh[i] = add_m(u, v, CF_B0); sh[i + half] = sub_m(u, v, CF_B0);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) {
-        sc[i] = cent_m(mul_m(mul_m(sh[i], tB.inv_n, CF_B0), tB.inv_psi_pows[i], CF_B0), CF_B0);
+    ntt4096_smem(sh, tB.w_inv, CF_B0);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) {
+        sc[i] = i32(cent_m(mul_m(mul_m(sh[sm_idx(i)], tB.inv_n, CF_B0), tB.inv_psi_pows[i], CF_B0), CF_B0));
     }
     __syncthreads();
-    // NTT_A -> d1A
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = mul_m(smod_m(sc[i], CF_A), tA.psi_pows[i], CF_A);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = mul_m(smod_m(i64(sc[i]), CF_A), tA.psi_pows[i], CF_A);
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tA.w_fwd[half + j], CF_A);
-            sh[i] = add_m(u, v, CF_A); sh[i + half] = sub_m(u, v, CF_A);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) d1A[off + i] = sh[i];
+    ntt4096_smem(sh, tA.w_fwd, CF_A);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) d1A[off + i] = sh[sm_idx(i)];
     __syncthreads();
-    // NTT_U -> d1U
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) sh[bitrev_d(i, 12)] = mul_m(smod_m(sc[i], CF_U), tU.psi_pows[i], CF_U);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) sh[sm_idx(bitrev_d(i, 12))] = mul_m(smod_m(i64(sc[i]), CF_U), tU.psi_pows[i], CF_U);
     __syncthreads();
-    for (int half = 1; half < D_SUB; half <<= 1) {
-        for (int k = threadIdx.x; k < D_SUB / 2; k += blockDim.x) {
-            int j = k & (half - 1); int i = (k - j) * 2 + j;
-            u32 u = sh[i], v = mul_m(sh[i + half], tU.w_fwd[half + j], CF_U);
-            sh[i] = add_m(u, v, CF_U); sh[i + half] = sub_m(u, v, CF_U);
-        }
-        __syncthreads();
-    }
-    for (int i = threadIdx.x; i < D_SUB; i += blockDim.x) d1U[off + i] = sh[i];
+    ntt4096_smem(sh, tU.w_fwd, CF_U);
+    for (int i = threadIdx.x; i < D_SUB; i += 512) d1U[off + i] = sh[sm_idx(i)];
 }
 
 // Fast coeff-domain digit decomposition (from coeff c1A, c1B -> NTT d0A,d0B,d0U,d1A,d1B,d1U)
@@ -581,16 +566,27 @@ __global__ void orbits_unpack_perm_kernel(
     polyB[idx] = smod_m(i64(val), CF_B0);
 }
 
-// GPU transpose [G*B=4096, D_SUB=4096] -> [D_SUB=4096, G*B=4096] (tiled 32x32 shared mem!)
-__global__ void transpose_4096_kernel(const u32* __restrict__ in, u32* __restrict__ out) {
+// Fused 32x32 shared-memory transpose [G*B=4096, D_SUB=4096] -> [D_SUB, G, 4_limbs, B] signed 7-bit split!
+// Eliminates writing & re-reading 128 MB d_WA/d_WB per Orbits block (115 GB HBM traffic saved across 32L!).
+__global__ void transpose_split_w_kernel(const u32* __restrict__ in, i8* __restrict__ Wd, u32 p) {
     __shared__ u32 tile[32][33];
     int x = blockIdx.x * 32 + threadIdx.x;
     int y = blockIdx.y * 32 + threadIdx.y;
     if (x < D_SUB && y < D_SUB) tile[threadIdx.y][threadIdx.x] = in[size_t(y) * D_SUB + x];
     __syncthreads();
-    int ox = blockIdx.y * 32 + threadIdx.x;
-    int oy = blockIdx.x * 32 + threadIdx.y;
-    if (ox < D_SUB && oy < D_SUB) out[size_t(oy) * D_SUB + ox] = tile[threadIdx.x][threadIdx.y];
+    int gb = blockIdx.y * 32 + threadIdx.x; // 0..4095 = g*64 + b
+    int k  = blockIdx.x * 32 + threadIdx.y; // 0..4095 = eval index
+    if (gb < D_SUB && k < D_SUB) {
+        u32 val = tile[threadIdx.x][threadIdx.y];
+        i8 d[4]; decomp7_d(val, p, d);
+        int g = gb >> 6;
+        int b = gb & 63;
+        i8* dst = Wd + (size_t(k) * G_ROT + g) * (4 * B_ROT) + b;
+        dst[0 * B_ROT] = d[0];
+        dst[1 * B_ROT] = d[1];
+        dst[2 * B_ROT] = d[2];
+        dst[3 * B_ROT] = d[3];
+    }
 }
 
 // Direct-from-CtBuf narrow_ms + split_cosets fused!
@@ -914,12 +910,17 @@ struct BridgeServerV2 {
     u32 *d_gd0B, *d_gd0U, *d_gd1A, *d_gd1U;       // [G_ROT, max_n_tok, D]
     u32 *d_yo0A, *d_yo0B, *d_yo1A, *d_yo1B;       // [max_n_tok, D]
     u32 *d_dm0A, *d_dm0B, *d_dm1A, *d_dm1B, *d_tmpN; // [max_n_cts, N_BIG]
-    // TC & weight unpack workspace (reused per block!)
-    u32 *d_WpolyA, *d_WpolyB, *d_WA, *d_WB;       // [4096, 4096]
+    // TC & weight unpack workspace (reused per block; d_XdA/d_XdB hoisted across 1->M outputs!)
+    u32 *d_WpolyA, *d_WpolyB;                    // [4096, 4096]
     u32 *d_Xtc, *d_Ytc;
-    i8 *d_Wd, *d_Xd;
+    i8 *d_WdA, *d_WdB, *d_XdA, *d_XdB;
     i32 *d_C;
-    i16 *d_wlo_stage; i8 *d_whi_stage;            // staging buffer for 1 block int16/24
+    // Double-buffered async pinned-host weight streaming!
+    i16 *d_wlo_stage[2];
+    i8  *d_whi_stage[2];
+    cudaStream_t copy_st;
+    cudaEvent_t  copy_ev[2];
+    cudaEvent_t  comp_ev[2];
 };
 
 static void upload_nttD(const NttTable& h, DevNtt& d) {
@@ -938,11 +939,11 @@ static void upload_nttN(const NttTable& h, Ntt65k& d) {
 static void unpack_orbits_block_internal(BridgeServerV2* srv, const i16* d_lo, const i8* d_hi, int is_i16, cudaStream_t st) {
     size_t sz = size_t(G_ROT) * B_ROT * D_SUB;
     orbits_unpack_perm_kernel<<<(sz + 255) / 256, 256, 0, st>>>(d_lo, d_hi, is_i16, srv->d_ge_inv_perm, srv->d_WpolyA, srv->d_WpolyB);
-    ntt_batch_kernel<<<G_ROT * B_ROT, 256, 0, st>>>(srv->d_WpolyA, G_ROT * B_ROT, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<G_ROT * B_ROT, 256, 0, st>>>(srv->d_WpolyB, G_ROT * B_ROT, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<G_ROT * B_ROT, 512, 0, st>>>(srv->d_WpolyA, G_ROT * B_ROT, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<G_ROT * B_ROT, 512, 0, st>>>(srv->d_WpolyB, G_ROT * B_ROT, 1, srv->d_nttD[1]);
     dim3 blk(32, 32), grd(D_SUB / 32, D_SUB / 32);
-    transpose_4096_kernel<<<grd, blk, 0, st>>>(srv->d_WpolyA, srv->d_WA);
-    transpose_4096_kernel<<<grd, blk, 0, st>>>(srv->d_WpolyB, srv->d_WB);
+    transpose_split_w_kernel<<<grd, blk, 0, st>>>(srv->d_WpolyA, srv->d_WdA, CF_A);
+    transpose_split_w_kernel<<<grd, blk, 0, st>>>(srv->d_WpolyB, srv->d_WdB, CF_B0);
 }
 
 static void run_ks_in_and_baby(
@@ -959,22 +960,22 @@ static void run_ks_in_and_baby(
         srv->d_d1A, srv->d_d1B, srv->d_d1U,
         srv->q0, srv->q1, srv->inv_q0_q1, n_cts);
     // 2. NTT digits -> KS_IN dot -> INTT -> div_p -> coeff-domain s_cf cts (cf0, cf1)
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0A, n_tok, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0B, n_tok, 1, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0U, n_tok, 1, srv->d_nttD[2]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1A, n_tok, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1B, n_tok, 1, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1U, n_tok, 1, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0A, n_tok, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0B, n_tok, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0U, n_tok, 1, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1A, n_tok, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1B, n_tok, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1U, n_tok, 1, srv->d_nttD[2]);
     ks_in_dot_kernel<<<(sz_tok + 255) / 256, 256, 0, st>>>(
         srv->d_d0A, srv->d_d0B, srv->d_d0U, srv->d_d1A, srv->d_d1B, srv->d_d1U, srv->d_ksk_in,
         srv->d_nttD[0].odd_eval, srv->d_nttD[1].odd_eval, srv->d_nttD[2].odd_eval,
         srv->d_rbA, srv->d_rbB, srv->d_rbU, srv->d_raA, srv->d_raB, srv->d_raU, n_cts);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbA, n_tok, 0, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbB, n_tok, 0, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbU, n_tok, 0, srv->d_nttD[2]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raA, n_tok, 0, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raB, n_tok, 0, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raU, n_tok, 0, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbA, n_tok, 0, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbB, n_tok, 0, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbU, n_tok, 0, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raA, n_tok, 0, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raB, n_tok, 0, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raU, n_tok, 0, srv->d_nttD[2]);
     div_p_kernel<<<(sz_tok + 255) / 256, 256, 0, st>>>(
         srv->d_rbA, srv->d_rbB, srv->d_rbU, srv->d_raA, srv->d_raB, srv->d_raU,
         srv->d_oc0A, srv->d_oc0B, srv->d_cf0A, srv->d_cf0B, srv->d_cf1A, srv->d_cf1B,
@@ -983,14 +984,14 @@ static void run_ks_in_and_baby(
     // 3. FAST BABY: digit decomp ONCE (in coeff domain!) -> 6 NTTs ONCE -> 1-kernel all-64 baby dot -> moddown_ntt!
     coeff_to_digits_kernel<<<(sz_tok + 255) / 256, 256, 0, st>>>(
         srv->d_cf1A, srv->d_cf1B, srv->d_d0A, srv->d_d0B, srv->d_d0U, srv->d_d1A, srv->d_d1B, srv->d_d1U, n_tok);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_cf0A, n_tok, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_cf0B, n_tok, 1, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0A, n_tok, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0B, n_tok, 1, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d0U, n_tok, 1, srv->d_nttD[2]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1A, n_tok, 1, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1B, n_tok, 1, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_d1U, n_tok, 1, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_cf0A, n_tok, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_cf0B, n_tok, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0A, n_tok, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0B, n_tok, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d0U, n_tok, 1, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1A, n_tok, 1, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1B, n_tok, 1, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_d1U, n_tok, 1, srv->d_nttD[2]);
 
     // b=0 (identity) goes directly into d_b0/d_b1[0] (d0A == NTT_A(cf1A), d1B == NTT_B(cf1B)!)
     CK(cudaMemcpyAsync(srv->d_b0A, srv->d_cf0A, sz_tok * 4, cudaMemcpyDeviceToDevice, st));
@@ -1006,27 +1007,29 @@ static void run_ks_in_and_baby(
 
     // ModDown in NTT domain for b=1..63 (offset by n_tok!)
     int n_b1 = (B_ROT - 1) * n_tok;
-    moddown_ntt_kernel<<<n_b1, 256, 0, st>>>(
+    moddown_ntt_kernel<<<n_b1, 512, 0, st>>>(
         srv->d_brbA + sz_tok, srv->d_brbB + sz_tok, srv->d_brbU + sz_tok,
         srv->d_cf0A, srv->d_cf0B, srv->d_baby_sk + D_SUB,
         srv->d_b0A + sz_tok, srv->d_b0B + sz_tok,
         srv->invU_A, srv->invU_B, n_b1, n_tok, srv->d_nttD[0], srv->d_nttD[1], srv->d_nttD[2]);
-    moddown_ntt_kernel<<<n_b1, 256, 0, st>>>(
+    moddown_ntt_kernel<<<n_b1, 512, 0, st>>>(
         srv->d_braA + sz_tok, srv->d_braB + sz_tok, srv->d_braU + sz_tok,
         nullptr, nullptr, nullptr,
         srv->d_b1A + sz_tok, srv->d_b1B + sz_tok,
         srv->invU_A, srv->invU_B, n_b1, n_tok, srv->d_nttD[0], srv->d_nttD[1], srv->d_nttD[2]);
+
+    // Hoisted pack + 7-bit split of baby inputs ONCE into d_XdA, d_XdB (reused across ALL M outputs in 1->M!)
+    size_t szX = size_t(D_SUB) * (2 * n_tok) * B_ROT;
+    pack_baby_for_tc_kernel<<<(szX + 255) / 256, 256, 0, st>>>(srv->d_b0A, srv->d_b1A, srv->d_Xtc, n_tok, B_ROT);
+    split_x_rev_b<<<(szX + 255) / 256, 256, 0, st>>>(srv->d_Xtc, srv->d_XdA, D_SUB, 2 * n_tok, B_ROT, CF_A);
+    pack_baby_for_tc_kernel<<<(szX + 255) / 256, 256, 0, st>>>(srv->d_b0B, srv->d_b1B, srv->d_Xtc, n_tok, B_ROT);
+    split_x_rev_b<<<(szX + 255) / 256, 256, 0, st>>>(srv->d_Xtc, srv->d_XdB, D_SUB, 2 * n_tok, B_ROT, CF_B0);
 }
 
 static void run_tc_block(BridgeServerV2* srv, int n_tok, int accum_giant, cudaStream_t st) {
     CB(cublasSetStream(srv->cub, st));
-    size_t szX = size_t(D_SUB) * (2 * n_tok) * B_ROT;
     size_t szY = size_t(D_SUB) * (2 * n_tok) * G_ROT;
-    size_t szW = size_t(D_SUB) * G_ROT * B_ROT;
-    auto tc_p = [&](const u32* dW, const u32* b0, const u32* b1, u32* g0, u32* g1, u32 p) {
-        pack_baby_for_tc_kernel<<<(szX + 255) / 256, 256, 0, st>>>(b0, b1, srv->d_Xtc, n_tok, B_ROT);
-        split_w_cat_b<<<(szW + 255) / 256, 256, 0, st>>>(dW, srv->d_Wd, D_SUB, G_ROT, B_ROT, p);
-        split_x_rev_b<<<(szX + 255) / 256, 256, 0, st>>>(srv->d_Xtc, srv->d_Xd, D_SUB, 2 * n_tok, B_ROT, p);
+    auto tc_p = [&](const i8* dWd, const i8* dXd, u32* g0, u32* g1, u32 p) {
         i32 alpha = 1, beta = 0;
         for (int k_exp = 0; k_exp < 7; k_exp++) {
             int w_off = (k_exp <= 3) ? 0 : (k_exp - 3) * B_ROT;
@@ -1035,16 +1038,16 @@ static void run_tc_block(BridgeServerV2* srv, int n_tok, int accum_giant, cudaSt
             CB(cublasGemmStridedBatchedEx(
                 srv->cub, CUBLAS_OP_T, CUBLAS_OP_N,
                 G_ROT, 2 * n_tok, k_eff, &alpha,
-                srv->d_Wd + w_off, CUDA_R_8I, 4 * B_ROT, size_t(G_ROT) * 4 * B_ROT,
-                srv->d_Xd + x_off, CUDA_R_8I, 4 * B_ROT, size_t(2 * n_tok) * 4 * B_ROT,
+                dWd + w_off, CUDA_R_8I, 4 * B_ROT, size_t(G_ROT) * 4 * B_ROT,
+                dXd + x_off, CUDA_R_8I, 4 * B_ROT, size_t(2 * n_tok) * 4 * B_ROT,
                 &beta, srv->d_C + size_t(k_exp) * szY, CUDA_R_32I, G_ROT, size_t(G_ROT) * 2 * n_tok,
                 D_SUB, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
         recomb_tile_b<<<(szY + 255) / 256, 256, 0, st>>>(srv->d_C, srv->d_Ytc, szY, p);
         unpack_tc_to_giant_kernel<<<(szY + 255) / 256, 256, 0, st>>>(srv->d_Ytc, g0, g1, n_tok, G_ROT, accum_giant, p);
     };
-    tc_p(srv->d_WA, srv->d_b0A, srv->d_b1A, srv->d_g0A, srv->d_g1A, CF_A);
-    tc_p(srv->d_WB, srv->d_b0B, srv->d_b1B, srv->d_g0B, srv->d_g1B, CF_B0);
+    tc_p(srv->d_WdA, srv->d_XdA, srv->d_g0A, srv->d_g1A, CF_A);
+    tc_p(srv->d_WdB, srv->d_XdB, srv->d_g0B, srv->d_g1B, CF_B0);
 }
 
 static void run_giant_and_ks_back(
@@ -1056,7 +1059,7 @@ static void run_giant_and_ks_back(
     size_t sz_big = size_t(n_cts) * N_BIG;
     // 1. Decomp g1[1..63] directly in NTT domain (6 NTTs/poly, skip g=0!)
     int n_g1 = (G_ROT - 1) * n_tok;
-    decomp_ntt_kernel<<<n_g1, 256, 0, st>>>(
+    decomp_ntt_kernel<<<n_g1, 512, 0, st>>>(
         srv->d_g1A + sz_tok, srv->d_g1B + sz_tok,
         srv->d_gd0B + sz_tok, srv->d_gd0U + sz_tok,
         srv->d_gd1A + sz_tok, srv->d_gd1U + sz_tok,
@@ -1070,14 +1073,14 @@ static void run_giant_and_ks_back(
         srv->d_rbA, srv->d_rbB, srv->d_rbU,
         srv->d_raA, srv->d_raB, srv->d_raU, n_tok);
     // 3. INTT ONLY the n_tok=128 summed outputs -> coeff-domain div_p!
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_oc0A, n_tok, 0, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_oc0B, n_tok, 0, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbA,  n_tok, 0, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbB,  n_tok, 0, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_rbU,  n_tok, 0, srv->d_nttD[2]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raA,  n_tok, 0, srv->d_nttD[0]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raB,  n_tok, 0, srv->d_nttD[1]);
-    ntt_batch_kernel<<<n_tok, 256, 0, st>>>(srv->d_raU,  n_tok, 0, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_oc0A, n_tok, 0, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_oc0B, n_tok, 0, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbA,  n_tok, 0, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbB,  n_tok, 0, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_rbU,  n_tok, 0, srv->d_nttD[2]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raA,  n_tok, 0, srv->d_nttD[0]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raB,  n_tok, 0, srv->d_nttD[1]);
+    ntt_batch_kernel<<<n_tok, 512, 0, st>>>(srv->d_raU,  n_tok, 0, srv->d_nttD[2]);
     div_p_kernel<<<(sz_tok + 255) / 256, 256, 0, st>>>(
         srv->d_rbA, srv->d_rbB, srv->d_rbU, srv->d_raA, srv->d_raB, srv->d_raU,
         srv->d_oc0A, srv->d_oc0B, srv->d_yo0A, srv->d_yo0B, srv->d_yo1A, srv->d_yo1B,
@@ -1217,10 +1220,16 @@ void* cf_v2_keygen(const int64_t* sk_big, u32 q0, u32 q1, u32 q2, uint64_t seed,
     alc(srv->d_yo0A, sz_big); alc(srv->d_yo0B, sz_big); alc(srv->d_yo1A, sz_big); alc(srv->d_yo1B, sz_big);
     alc(srv->d_dm0A, sz_big); alc(srv->d_dm0B, sz_big); alc(srv->d_dm1A, sz_big); alc(srv->d_dm1B, sz_big);
     alc(srv->d_tmpN, sz_big);
-    alc(srv->d_WpolyA, szW); alc(srv->d_WpolyB, szW); alc(srv->d_WA, szW); alc(srv->d_WB, szW);
+    alc(srv->d_WpolyA, szW); alc(srv->d_WpolyB, szW);
     alc(srv->d_Xtc, szX); alc(srv->d_Ytc, szY);
-    alc(srv->d_Wd, 4 * szW); alc(srv->d_Xd, 4 * szX); alc(srv->d_C, 7 * szY);
-    alc(srv->d_wlo_stage, szW); alc(srv->d_whi_stage, szW);
+    alc(srv->d_WdA, 4 * szW); alc(srv->d_WdB, 4 * szW); alc(srv->d_XdA, 4 * szX); alc(srv->d_XdB, 4 * szX); alc(srv->d_C, 7 * szY);
+    for (int s = 0; s < 2; s++) {
+        alc(srv->d_wlo_stage[s], szW);
+        alc(srv->d_whi_stage[s], szW);
+        CK(cudaEventCreateWithFlags(&srv->copy_ev[s], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&srv->comp_ev[s], cudaEventDisableTiming));
+    }
+    CK(cudaStreamCreateWithFlags(&srv->copy_st, cudaStreamNonBlocking));
     return (void*)srv;
 }
 
@@ -1249,16 +1258,21 @@ void cf_v2_free(void* handle) {
     cudaFree(srv->d_yo0A); cudaFree(srv->d_yo0B); cudaFree(srv->d_yo1A); cudaFree(srv->d_yo1B);
     cudaFree(srv->d_dm0A); cudaFree(srv->d_dm0B); cudaFree(srv->d_dm1A); cudaFree(srv->d_dm1B);
     cudaFree(srv->d_tmpN);
-    cudaFree(srv->d_WpolyA); cudaFree(srv->d_WpolyB); cudaFree(srv->d_WA); cudaFree(srv->d_WB);
-    cudaFree(srv->d_Xtc); cudaFree(srv->d_Ytc); cudaFree(srv->d_Wd); cudaFree(srv->d_Xd); cudaFree(srv->d_C);
-    cudaFree(srv->d_wlo_stage); cudaFree(srv->d_whi_stage);
+    cudaFree(srv->d_WpolyA); cudaFree(srv->d_WpolyB);
+    cudaFree(srv->d_Xtc); cudaFree(srv->d_Ytc); cudaFree(srv->d_WdA); cudaFree(srv->d_WdB); cudaFree(srv->d_XdA); cudaFree(srv->d_XdB); cudaFree(srv->d_C);
+    for (int s = 0; s < 2; s++) {
+        cudaFree(srv->d_wlo_stage[s]);
+        cudaFree(srv->d_whi_stage[s]);
+        cudaEventDestroy(srv->copy_ev[s]);
+        cudaEventDestroy(srv->comp_ev[s]);
+    }
+    cudaStreamDestroy(srv->copy_st);
     cublasDestroy(srv->cub);
     delete srv;
 }
 
 // Execute 1-input -> N_out-output Orbits(4096,1,1) projection directly on GPU CtBufs (QKV: 1->2, O: 1->1, GU: 1->7)!
-// `w_lo_ptrs[o]` & `w_hi_ptrs[o]` can be HOST (pinned or pageable) or DEVICE pointers (`weights_on_gpu` flag).
-// `out_ct_bases[o]` points to the output CtBuf base for output block `o` (holding `n_cts` ciphertexts).
+// `w_lo_ptrs[o]` & `w_hi_ptrs[o]` can be HOST (pinned -> async double-buffered!) or DEVICE pointers (`weights_on_gpu`).
 int cf_v2_exec_1_to_M(
     void* handle,
     const u32* d_in_base, u64 in_ct_stride, u64 in_part_stride, int n_cts,
@@ -1270,21 +1284,38 @@ int cf_v2_exec_1_to_M(
     cudaStream_t st = (cudaStream_t)stream_ptr;
     int n_tok = n_cts * T_COS;
     size_t szW = size_t(G_ROT) * B_ROT * D_SUB;
-    // Shared KS_IN + BABY once across ALL n_out_blocks!
+    auto start_copy = [&](int idx, int buf) {
+        int blk_i16 = is_i16_arr ? is_i16_arr[idx] : 0;
+        CK(cudaMemcpyAsync(srv->d_wlo_stage[buf], w_lo_ptrs[idx], szW * 2, cudaMemcpyHostToDevice, srv->copy_st));
+        if (!blk_i16 && w_hi_ptrs && w_hi_ptrs[idx]) {
+            CK(cudaMemcpyAsync(srv->d_whi_stage[buf], w_hi_ptrs[idx], szW, cudaMemcpyHostToDevice, srv->copy_st));
+        }
+        CK(cudaEventRecord(srv->copy_ev[buf], srv->copy_st));
+    };
+    if (!weights_on_gpu && n_out_blocks > 0) {
+        start_copy(0, 0);
+    }
+    // Shared KS_IN + BABY + hoisted baby TC pack/split ONCE across ALL n_out_blocks!
     run_ks_in_and_baby(srv, d_in_base, in_ct_stride, in_part_stride, n_cts, st);
     for (int o = 0; o < n_out_blocks; o++) {
         int blk_i16 = is_i16_arr ? is_i16_arr[o] : 0;
         const i16* dlo = w_lo_ptrs[o];
         const i8* dhi = w_hi_ptrs ? w_hi_ptrs[o] : nullptr;
         if (!weights_on_gpu) {
-            CK(cudaMemcpyAsync(srv->d_wlo_stage, dlo, szW * 2, cudaMemcpyHostToDevice, st));
-            dlo = srv->d_wlo_stage;
-            if (!blk_i16 && dhi) {
-                CK(cudaMemcpyAsync(srv->d_whi_stage, dhi, szW, cudaMemcpyHostToDevice, st));
-                dhi = srv->d_whi_stage;
+            int cur = o & 1;
+            CK(cudaStreamWaitEvent(st, srv->copy_ev[cur], 0));
+            dlo = srv->d_wlo_stage[cur];
+            dhi = (!blk_i16 && dhi) ? srv->d_whi_stage[cur] : nullptr;
+            if (o + 1 < n_out_blocks) {
+                int nxt = (o + 1) & 1;
+                if (o >= 1) CK(cudaStreamWaitEvent(srv->copy_st, srv->comp_ev[nxt], 0));
+                start_copy(o + 1, nxt);
             }
         }
         unpack_orbits_block_internal(srv, dlo, dhi, blk_i16, st);
+        if (!weights_on_gpu) {
+            CK(cudaEventRecord(srv->comp_ev[o & 1], st));
+        }
         run_tc_block(srv, n_tok, 0, st);
         run_giant_and_ks_back(srv, d_out_bases[o], out_ct_stride, out_part_stride, n_cts, out_limbs, st);
     }
@@ -1304,23 +1335,91 @@ int cf_v2_exec_M_to_1(
     cudaStream_t st = (cudaStream_t)stream_ptr;
     int n_tok = n_cts * T_COS;
     size_t szW = size_t(G_ROT) * B_ROT * D_SUB;
+    auto start_copy = [&](int idx, int buf) {
+        int blk_i16 = is_i16_arr ? is_i16_arr[idx] : 0;
+        CK(cudaMemcpyAsync(srv->d_wlo_stage[buf], w_lo_ptrs[idx], szW * 2, cudaMemcpyHostToDevice, srv->copy_st));
+        if (!blk_i16 && w_hi_ptrs && w_hi_ptrs[idx]) {
+            CK(cudaMemcpyAsync(srv->d_whi_stage[buf], w_hi_ptrs[idx], szW, cudaMemcpyHostToDevice, srv->copy_st));
+        }
+        CK(cudaEventRecord(srv->copy_ev[buf], srv->copy_st));
+    };
+    if (!weights_on_gpu && n_in_blocks > 0) {
+        start_copy(0, 0);
+    }
     for (int ib = 0; ib < n_in_blocks; ib++) {
         int blk_i16 = is_i16_arr ? is_i16_arr[ib] : 0;
         run_ks_in_and_baby(srv, d_in_bases[ib], in_ct_stride, in_part_stride, n_cts, st);
         const i16* dlo = w_lo_ptrs[ib];
         const i8* dhi = w_hi_ptrs ? w_hi_ptrs[ib] : nullptr;
         if (!weights_on_gpu) {
-            CK(cudaMemcpyAsync(srv->d_wlo_stage, dlo, szW * 2, cudaMemcpyHostToDevice, st));
-            dlo = srv->d_wlo_stage;
-            if (!blk_i16 && dhi) {
-                CK(cudaMemcpyAsync(srv->d_whi_stage, dhi, szW, cudaMemcpyHostToDevice, st));
-                dhi = srv->d_whi_stage;
+            int cur = ib & 1;
+            CK(cudaStreamWaitEvent(st, srv->copy_ev[cur], 0));
+            dlo = srv->d_wlo_stage[cur];
+            dhi = (!blk_i16 && dhi) ? srv->d_whi_stage[cur] : nullptr;
+            if (ib + 1 < n_in_blocks) {
+                int nxt = (ib + 1) & 1;
+                if (ib >= 1) CK(cudaStreamWaitEvent(srv->copy_st, srv->comp_ev[nxt], 0));
+                start_copy(ib + 1, nxt);
             }
         }
         unpack_orbits_block_internal(srv, dlo, dhi, blk_i16, st);
+        if (!weights_on_gpu) {
+            CK(cudaEventRecord(srv->comp_ev[ib & 1], st));
+        }
         run_tc_block(srv, n_tok, ib > 0 ? 1 : 0, st);
     }
     run_giant_and_ks_back(srv, d_out_base, out_ct_stride, out_part_stride, n_cts, out_limbs, st);
+    return 0;
+}
+
+// Pinned host allocation for zero-VRAM, zero-stall async Orbits weight streaming!
+int cf_v2_alloc_pinned_block(const i16* h_lo, const i8* h_hi, int is_i16, i16** p_lo_out, i8** p_hi_out) {
+    size_t szW = size_t(G_ROT) * B_ROT * D_SUB;
+    i16* plo = nullptr;
+    i8* phi = nullptr;
+    CK(cudaHostAlloc(&plo, szW * 2, cudaHostAllocDefault));
+    memcpy(plo, h_lo, szW * 2);
+    if (!is_i16 && h_hi) {
+        CK(cudaHostAlloc(&phi, szW, cudaHostAllocDefault));
+        memcpy(phi, h_hi, szW);
+    }
+    *p_lo_out = plo;
+    *p_hi_out = phi;
+    return 0;
+}
+
+void cf_v2_free_pinned_block(i16* p_lo, i8* p_hi) {
+    if (p_lo) cudaFreeHost(p_lo);
+    if (p_hi) cudaFreeHost(p_hi);
+}
+
+__global__ void scale_ntt_3limbs_kernel(u32* __restrict__ base, u64 part_stride, u32 q0, u32 q1, u32 q2, u32 k0, u32 k1, u32 k2) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N_BIG) return;
+    u32 qs[3] = {q0, q1, q2};
+    u32 ks[3] = {k0, k1, k2};
+    for (int part = 0; part < 2; part++) {
+        u32* p = base + size_t(part) * part_stride;
+        for (int r = 0; r < 3; r++) {
+            u64 v = u64(p[r * N_BIG + i]) * u64(ks[r]);
+            p[r * N_BIG + i] = u32(v % u64(qs[r]));
+        }
+    }
+}
+
+int cf_v2_scale_ntt_3limbs_gpu(u32* d_base, u64 part_stride, u32 q0, u32 q1, u32 q2, u64 k_int, void* stream_ptr) {
+    cudaStream_t st = (cudaStream_t)stream_ptr;
+    scale_ntt_3limbs_kernel<<<N_BIG / 256, 256, 0, st>>>(
+        d_base, part_stride, q0, q1, q2,
+        u32(k_int % q0), u32(k_int % q1), u32(k_int % q2));
+    return 0;
+}
+
+int cf_v2_copy_compact_d2d(const u32* d_src, u64 src_part_stride, u32* d_dst, u64 dst_part_stride, int n_limbs, void* stream_ptr) {
+    cudaStream_t st = (cudaStream_t)stream_ptr;
+    size_t words = size_t(n_limbs) * N_BIG;
+    CK(cudaMemcpyAsync(d_dst, d_src, words * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(d_dst + dst_part_stride, d_src + src_part_stride, words * 4, cudaMemcpyDeviceToDevice, st));
     return 0;
 }
 
