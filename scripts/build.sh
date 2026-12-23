@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# End-to-end build script for Nyx (`nisrvv3`, `nicliopt`, `keys`, `convert`, and all 12 CUDA/C++ decoder libs).
+# End-to-end build script for Nyx (`nisrvv3`, `nicliopt`, `keys`, `convert`, `convert_maps`, `ntt_embank`, `hostplan`, and all 12 CUDA/C++ decoder libs).
 # Builds cleanly directly from a stock upstream Perseus checkout (commit d9783ed8).
 #
 # Usage:
-#   PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh [all|keys|cuda|srv|cli]
+#   PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh [all|keys|hostplan|cuda|srv|cli]
 #
 # Key environment variables:
 #   PERSEUS_DIR         Path to stock upstream Perseus checkout (gladia-research-group/perseus @ d9783ed8)
@@ -50,7 +50,7 @@ if [[ "$CARGO_OFFLINE" == "1" ]]; then
 fi
 
 build_keys() {
-    echo "[build] Compiling CPU client keygen helper (keys) and edge converter (convert)..."
+    echo "[build] Compiling CPU helpers (keys, convert, convert_maps, ntt_embank)..."
     command -v g++ >/dev/null 2>&1 || { echo "ERROR: g++ not found" >&2; exit 1; }
     local crypto_lib="-lcrypto"
     if ldconfig -p 2>/dev/null | grep -q 'libcrypto\.so\.3'; then
@@ -60,7 +60,29 @@ build_keys() {
         -I"$DEC_DIR/include" "$DEC_DIR/keys.cpp" "$crypto_lib" -o "$BIN_DIR/keys"
     g++ -std=c++17 -march=native -fopenmp -O3 \
         -I"$DEC_DIR/include" "$DEC_DIR/convert.cpp" "$crypto_lib" -o "$BIN_DIR/convert"
-    sha256sum "$BIN_DIR/keys" "$BIN_DIR/convert"
+    g++ -std=c++17 -march=native -fopenmp -O3 \
+        -I"$DEC_DIR/include" "$DEC_DIR/tools/convert_maps.cpp" "$crypto_lib" -o "$BIN_DIR/convert_maps"
+    g++ -std=c++17 -march=native -fopenmp -O3 \
+        -I"$DEC_DIR/include" "$DEC_DIR/tools/ntt_embank.cpp" -o "$BIN_DIR/ntt_embank"
+    sha256sum "$BIN_DIR/keys" "$BIN_DIR/convert" "$BIN_DIR/convert_maps" "$BIN_DIR/ntt_embank"
+}
+
+build_hostplan() {
+    : "${PERSEUS_DIR:?Set PERSEUS_DIR to your Perseus Rust workspace checkout}"
+    [[ -d "$PERSEUS_DIR/crates/pc-tools" ]] || { echo "ERROR: $PERSEUS_DIR/crates/pc-tools not found" >&2; exit 1; }
+    local ws="$WORK_DIR/build/hostplan_ws"
+    echo "[build] Building CPU-only hostplan (generates edges/first.i128 + edges/plan.json)..."
+    rm -rf "$ws" && mkdir -p "$ws"
+    tar -C "$PERSEUS_DIR" --exclude=./target --exclude=./.git -cf - . | tar -C "$ws" -xpf -
+    cp "$DEC_DIR/tools/hostplan.rs" "$ws/crates/pc-tools/src/bin/hostplan.rs"
+    export CARGO_TARGET_DIR="$WORK_DIR/build/target_hostplan"
+    (
+        cd "$ws"
+        cargo build "${CARGO_FLAGS[@]}" -p pc-tools --bin hostplan
+    )
+    cp "$CARGO_TARGET_DIR/release/hostplan" "$BIN_DIR/hostplan.new"
+    mv "$BIN_DIR/hostplan.new" "$BIN_DIR/hostplan"
+    sha256sum "$BIN_DIR/hostplan"
 }
 
 build_cuda() {
@@ -183,16 +205,18 @@ build_cli() {
 case "$WHAT" in
     all)
         build_keys
+        build_hostplan
         build_cuda
         build_srv
         build_cli
         ;;
-    keys) build_keys ;;
-    cuda) build_cuda ;;
-    srv)  build_srv ;;
-    cli)  build_cli ;;
+    keys)     build_keys ;;
+    hostplan) build_hostplan ;;
+    cuda)     build_cuda ;;
+    srv)      build_srv ;;
+    cli)      build_cli ;;
     *)
-        echo "Usage: $0 [all|keys|cuda|srv|cli]" >&2
+        echo "Usage: $0 [all|keys|hostplan|cuda|srv|cli]" >&2
         exit 2
         ;;
 esac

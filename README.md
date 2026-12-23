@@ -91,7 +91,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 ## Quickstart
 
 ### 1. Clone stock upstream Perseus & build everything end-to-end
-`scripts/build.sh all` mirrors stock Perseus (`d9783ed8`) read-only, applies Nyx's `t1fi` and TFHE patches automatically, and compiles the CPU client keygen helper (`keys`), all 12 CUDA/C++ decoder libraries, `nisrvv3`, and `nicliopt`:
+`scripts/build.sh all` mirrors stock Perseus (`d9783ed8`) read-only, applies Nyx's `t1fi` and TFHE patches automatically, and compiles the CPU client/export helpers (`keys`, `convert`, `convert_maps`, `ntt_embank`, `hostplan`), all 12 CUDA/C++ decoder libraries, `nisrvv3`, and `nicliopt`:
 ```bash
 git clone https://github.com/gladia-research-group/perseus.git /path/to/perseus
 git -C /path/to/perseus checkout d9783ed81bae6c7dfea8335fb7c16590d51de375
@@ -99,19 +99,34 @@ git -C /path/to/perseus checkout d9783ed81bae6c7dfea8335fb7c16590d51de375
 PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh all
 ```
 
-### 2. Run a separated client–server demo
-Use `assets/softplus_wide.txt` for the widened finite-domain Chebyshev table (`z ∈ [-30.0, +31.6]`, `0.00 ms` overhead, verified zero-glitch across `25,600` live tokens):
+### 2. Export runtime tables from your Hugging Face `Llama-3.1-8B-Instruct` checkpoint (CPU-only)
 ```bash
-MODEL_DIR=/path/to/Llama-3.1-8B-Instruct \
+python3 export/export_llama31.py \
+  --model-dir /path/to/Meta-Llama-3.1-8B-Instruct \
+  --out-dir ./work/exported \
+  --bin-dir ./work/bin
+```
+
+### 3. Run a separated client–server demo
+`assets/softplus.txt` defaults to the verified widened Chebyshev table (`z ∈ [-30.0, +31.6]`, `0.00 ms` overhead, zero glitches across `25,600` live tokens):
+```bash
+MODEL_DIR=/path/to/Meta-Llama-3.1-8B-Instruct \
 WORK_DIR=./work \
-NI_ENV="T1_GS=0,NI_FAST_BTS=1,NI_GM_FINISH=1,NI_RDIRECT=5,NI_MLUT=1,NI_ARG_GRAPH=1,NI_PROF=0,NI_SOFTPLUS=$PWD/assets/softplus_wide.txt" \
+NI_PLANS_DIR=$PWD/work/exported/plans \
+NI_TABLES_DIR=$PWD/work/exported/tables \
+NI_EDGES_DIR=$PWD/work/exported/edges \
+NI_STAGE_BASE=$PWD/work/exported/stage_base \
 bash scripts/run_demo.sh --prompt "Write a haiku about a quiet lighthouse in winter." --gen 32
 ```
 
-### 3. Reproduce benchmarks & run offline hygiene checks
+### 4. Reproduce benchmarks, 128-bit security estimates & offline checks
 ```bash
+# Reproduce all Table 3 Lattice Estimator numbers (BDGL16 / MATZOV / ADPS16)
+uv run --with passagemath-standard python3 security/estimate_security.py \
+  --estimator-dir /path/to/lattice-estimator --cases active --quick
+
 # Dry-run or execute verified B200 suites (v3, tie6a, suite6c, large)
-WORK_DIR=./work MODEL_DIR=/path/to/Llama-3.1-8B-Instruct \
+WORK_DIR=./work MODEL_DIR=/path/to/Meta-Llama-3.1-8B-Instruct \
   bash scripts/reproduce_benchmarks.sh v3 --dry-run
 
 # Offline release audit (no GPU required)
@@ -132,14 +147,17 @@ nyx/
 ├── src/
 │   ├── server/                 #   GPU server (ni_server_opt.rs) + attention CUDA kernels (libt1hs_opt.so)
 │   ├── client/                 #   Separated CPU client daemon (ni_client_opt.rs)
-│   ├── decoder/                #   All 11 companion CUDA/C++ decoder libs + client keygen helper (keys.cpp)
-│   ├── prefill/                #   32-layer zero-shortcut batched prefill + joint 128->32 handoff engine
+│   ├── decoder/                #   All 11 companion CUDA/C++ decoder libs + CPU keygen/export tools
+│   ├── prefill/                #   32-layer zero-shortcut batched prefill + single-process joint 128->32 engine
 │   └── patches/                #   Clean patches vs. stock Perseus d9783ed8 (perseus_t1fi, pc_tfhe_ser, pc_gpu_tfhe)
+├── export/                     #   Deterministic HF Llama-3.1-8B-Instruct weight-to-table exporter (export_llama31.py)
+├── security/                   #   Reproducible malb/lattice-estimator audit script (estimate_security.py)
 ├── assets/
-│   ├── softplus.txt            #   Default degree-19 Chebyshev table (z in [-15.7, +26.1])
-│   ├── softplus_wide.txt       #   Widened glitch-safe table (z in [-30.0, +31.6], 0 ms overhead)
+│   ├── softplus.txt            #   Default widened glitch-safe Chebyshev table (z in [-30.0, +31.6], 0 ms overhead)
+│   ├── softplus_wide.txt       #   Alias of widened table (z in [-30.0, +31.6])
+│   ├── softplus_default_orig.txt # Original [-15.7, +26.1] table (for glitch-token ablation reproduction)
 │   ├── arg_rots.json           #   Audited 48 argmax rotation steps (strict subset of 71 decoder rots)
-│   └── plans/                  #   Public decoder polynomial & rotation schedules (gm/share/gs/gi/hs/tail16/ft_joint)
+│   └── plans/                  #   Weight-free decoder schedules & export calibrations (gm/share/gs/gi/hs/calib/results)
 ├── eval/                       #   Benchmark launcher (run_suite.py) and FP64/FP32/BF16/poly scorers
 ├── scripts/                    #   build.sh, start_client.sh, stop_client.sh, run_demo.sh, audit_release.py
 ├── BENCHMARKS.md               #   Complete live B200 measurements, 25.6K audit, prefill32, and ablations
@@ -153,7 +171,7 @@ nyx/
 
 ## Build Requirements & Roadmap
 
-- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, `keys`, 32-layer batched prefill sources, and all structural schedule plans are bundled directly in this repository.
+- **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, CPU keygen/export tools, 32-layer batched prefill sources, weight-free calibration plans, Hugging Face weight exporter, and Lattice Estimator audit scripts are bundled directly in this repository.
 - **Roadmap:** Further `Lift_GU` compression (smaller MLP evaluation ring), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
 
 ---

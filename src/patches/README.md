@@ -33,12 +33,12 @@ python3 /path/to/nyx/src/patches/patch_tfhe_lwe.py "$PERSEUS_DIR/crates/pc-gpu/s
 
 ## Bundled Native Decoder Libraries (`src/decoder/` & `src/server/`)
 
-`scripts/build.sh` compiles every native dependency directly from bundled C++/CUDA source:
-- **CPU client keygen & edge helpers (`$BIN_DIR/`):** `keys` ([`../decoder/keys.cpp`](../decoder/keys.cpp)) and `convert` ([`../decoder/convert.cpp`](../decoder/convert.cpp)).
+`scripts/build.sh` compiles every native dependency directly from bundled C++/CUDA/Rust source:
+- **CPU client keygen & export helpers (`$BIN_DIR/`):** `keys` ([`../decoder/keys.cpp`](../decoder/keys.cpp)), `convert` ([`../decoder/convert.cpp`](../decoder/convert.cpp)), `convert_maps` ([`../decoder/tools/convert_maps.cpp`](../decoder/tools/convert_maps.cpp)), `ntt_embank` ([`../decoder/tools/ntt_embank.cpp`](../decoder/tools/ntt_embank.cpp)), and `hostplan` ([`../decoder/tools/hostplan.rs`](../decoder/tools/hostplan.rs)).
 - **All 12 CUDA/C++ shared libraries (`$LIB_DIR/`):** `libt1hs_opt.so` ([`../server/`](../server/)), `libedge.so`, `libfullmask.so`, `libdj.so`, `libcq.so` (CUPTI or automatic no-op fallback), `libt1cn.so`, `libt1out.so`, `libt1bcast.so`, `libt1gm.so`, `libt1writer.so`, `libt1both.so`, and `libt1frame.so` ([`../decoder/`](../decoder/)).
-- **Public structural decoder plans (`assets/plans/`):** `gm.json`, `share.json`, `gs.json`, `gs_share.json`, `gi.json`, `hs.json`, `tail16.json`, and `fv80n/ft_joint.json`.
+- **Weight-free schedules, HF exporter & security audit:** [`../../assets/plans/`](../../assets/plans/), [`../../export/export_llama31.py`](../../export/export_llama31.py) (generates all runtime binary tables locally from a user's frozen Meta `Llama-3.1-8B-Instruct` checkpoint), and [`../../security/estimate_security.py`](../../security/estimate_security.py).
 
-Only the frozen Meta `Llama-3.1-8B-Instruct` weights (`MODEL_DIR`, under Meta's license) and weight-derived plaintext tables (`NI_TABLES_DIR`, `NI_EDGES_DIR`, `NI_STAGE_BASE`) remain external.
+Only a stock upstream Perseus checkout (`d9783ed8`, `BUSL-1.1`) and frozen Meta `Llama-3.1-8B-Instruct` weights (`MODEL_DIR`) are supplied externally.
 
 ## Optional Engine Protocol v2 (`stream_v2/`)
 

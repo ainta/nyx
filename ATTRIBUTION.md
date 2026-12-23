@@ -26,10 +26,10 @@ Perseus provides the base 32-bit GPU CKKS runtime, in-kernel ChaCha12 key-switch
 3. **`pc_gpu_tfhe.patch` / `patch_tfhe_lwe.py` (`crates/pc-gpu/src/tfhe.rs`, `+55` lines):**
    - Adds `lwe_lin_c`, `lwe_pbs`, CUDA-graph-safe `native_ks_out` (`s_br → s_lwe`), `download_lwe`, and `native_to_lwe` for direct single-PBS normalization and compact 17-bit encrypted output extraction.
 
-### B. Full Native Decoder Libraries & Keygen Helpers (`src/decoder/`)
-- **CPU client helpers:** `keys.cpp` (`NI_KEYS_BIN`: subring `d_num = 2` and `CV` key synthesis) and `convert.cpp` (edge table converter).
+### B. Full Native Decoder Libraries, Keygen & Export Tools (`src/decoder/`, `export/`, `security/`)
+- **CPU helpers (`src/decoder/` & `src/decoder/tools/`):** `keys.cpp` (`NI_KEYS_BIN`: subring `d_num = 2` and `CV` key synthesis), `convert.cpp`, `convert_maps.cpp`, `ntt_embank.cpp`, and `hostplan.rs`.
 - **11 companion CUDA/C++ libraries:** `edge.cu` (`libedge.so`), `fullmask.cu` (`libfullmask.so`), `dj_wide.cu` (`libdj.so`), `cq_trace.cpp` (`libcq.so`), `t1cn.cu` (`libt1cn.so`), `t1out.cu` (`libt1out.so`), `t1bcast.cu` (`libt1bcast.so`), `t1gm.cu` (`libt1gm.so`), `t1writer.cu` (`libt1writer.so`), `t1both.cu` (`libt1both.so`), and `t1frame.cu` (`libt1frame.so`), plus all required C++/CUDA headers (`src/decoder/include/`, `src/decoder/out_include/`).
-- **Public structural plans (`assets/plans/`):** `gm.json`, `share.json`, `gs.json`, `gs_share.json`, `gi.json`, `hs.json`, `tail16.json`, and `fv80n/ft_joint.json`.
+- **Weight-free plans, HF exporter & security audit:** `assets/plans/` (runtime schedules + `calib/` + `results/`), `export/export_llama31.py` + `fhe_math.py`, and `security/estimate_security.py`.
 
 ### C. Non-Interactive Server, Client & Attention Extensions (`src/server/`, `src/client/`)
 1. **`src/server/ni_server_opt.rs` (`nisrvv3`):** Integrates tie-safe hybrid CKKS/TFHE 128,256-way argmax into the 32-layer subring-factored, 66-lift B200 decoder (`0` client rounds, `secret_on_server = false`, `T1_GS=0`, resident argmax lifts, `tv13`, `k_l = 2` MLUT, 17-bit `s_lwe` output, `28,643`-node CUDA graph at `268.9 ms`).

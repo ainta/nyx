@@ -28,7 +28,7 @@ All cryptographic secrets (`s` with unified `a == b`, subring secret `s_sub`, TF
 
 ## 2. Full-Stack `malb/lattice-estimator` Security Verification
 
-Every lattice parameter set was verified offline using [`malb/lattice-estimator`](https://github.com/malb/lattice-estimator) via `passagemath 10.8.17` across all three standard cost models: Homomorphic Encryption Standard / `BDGL16` sieving, `MATZOV` dual attack, and asymptotic `ADPS16` Core-SVP.
+Every lattice parameter set was verified offline using [`malb/lattice-estimator`](https://github.com/malb/lattice-estimator) via `passagemath 10.8.17` across all three standard cost models: Homomorphic Encryption Standard / `BDGL16` sieving, `MATZOV` dual attack, and asymptotic `ADPS16` Core-SVP. Run [`security/estimate_security.py`](security/estimate_security.py) (see [`security/README.md`](security/README.md)) to reproduce every row below.
 
 - **All active keys clear 128-bit HE-Standard security (`BDGL16 ≥ 129.34 b`)**, and **every Nyx subring and TFHE key clears `MATZOV ≥ 133.54 b`**.
 - **Proactive `d_num = 1 → 2` hardening:** Our audit caught and rejected an initial single-digit subring key (`d_num = 1`, `108` bits, `128.5 b` `BDGL16` but `126.9 b` `MATZOV`). Upgrading to `d_num = 2` (`80` bits) raised subring security to **`178.5 b` `BDGL16` / `174.6 b` `MATZOV` / `148.3 b` Core-SVP** at the same `D = 4,096`.
