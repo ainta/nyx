@@ -130,7 +130,7 @@ integrated 32-layer decoder, linear projections fall below 4\% of layer cost.
 \para{Bootstrap collapse ($214\to 66$ lifts) and 8-stage attention.}
 With linear layers compressed, bootstrapping and attention nonlinearities
 dominate. We restructure the 32-layer schedule from 214 bootstraps down to
-\emph{66 real lifts per token}—two lifts per interior layer (31 \code{QKV}
+\emph{66 real lifts per token}---two lifts per interior layer (31 \code{QKV}
 lifts plus 31 shorter raise-drop-5 \code{Gate+Up} lifts landing at limb 18)
 and four edge lifts at layers 0, 31, and the output head. Each attention block
 shares two query fields across 16 key and 32 value cache pages (\SI{19.94}{GB}
@@ -168,8 +168,8 @@ the average of two unrelated embedding rows. Across real near-tie pairs
 span $1.04\text{--}14.06\times$ (median $1.26\times$). Exact and near ties are
 routine: 8 of 423 real BF16 logit vectors have exact $0.0$ ties, 7 of 122 FP32
 vectors have gaps $\le 0.05$ (minimum $0.0117$), and CKKS logits carry
-$\approx 0.05$ RMS noise. The selector must therefore resolve every input—even
-a 16-way exact tie—to a single crisp index.
+$\approx 0.05$ RMS noise. The selector must therefore resolve every input---even
+a 16-way exact tie---to a single crisp index.
 
 \para{Five-stage hybrid CKKS/TFHE argmax.} We let CKKS execute wide parallel
 arithmetic over all 128,256 slots and delegate every scalar normalizer and
@@ -231,7 +231,7 @@ single-PBS normalization in rounds 5--9 replaces four PBS calls and a rotation
 per round with one lookup and skips Stage-E's first renormalization;
 (3) $k_\ell=2$ multi-LUT interleaved PBS halves 64 class lookups to 32 per
 level, removing 8 PBS passes per token; and (4) capturing the entire integrated
-argmax—every CKKS op, lift, TFHE switch, PBS, and output key-switch—into a
+argmax---every CKKS op, lift, TFHE switch, PBS, and output key-switch---into a
 single \emph{28,643-node CUDA graph} removes launch overhead and guarantees
 data-independent execution time.
 

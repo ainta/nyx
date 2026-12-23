@@ -2,7 +2,7 @@
 
 **The first single-GPU, zero-round homomorphic inference engine to exceed 1 token/second on frozen Llama-3.1-8B-Instruct with per-client keys, 128-bit security, and full 32-layer batched encrypted prefill.**
 
-**Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU* (Sunghyeon Jo, QED)
+**Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU* (Sunghyeon Jo, QED)
 
 ---
 
@@ -180,7 +180,7 @@ nyx/
 
 ```bibtex
 @misc{jo2026nyx,
-  title       = {Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second for Frozen Llama-3.1-8B-Instruct on a Single GPU},
+  title       = {Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU},
   author      = {Sunghyeon Jo},
   institution = {QED},
   year        = {2026}

@@ -18,8 +18,8 @@ All experiments execute frozen, unmodified Llama-3.1-8B-Instruct
 server processes communicating over a local Unix socket (with server-side
 decryption disabled and zero intermediate client rounds). Latencies are
 GPU-timed in steady state after CUDA-graph capture. We compare encrypted
-selections against four plaintext references—FP64, FP32, BF16, and \emph{poly}
-(exact cleartext evaluation of our polynomial circuit)—reporting teacher-forced
+selections against four plaintext references---FP64, FP32, BF16, and \emph{poly}
+(exact cleartext evaluation of our polynomial circuit)---reporting teacher-forced
 top-1 disagreement with 95\% Wilson confidence intervals, KL divergence, and
 maximum overridden logit gap $\Delta$.
 
@@ -74,7 +74,7 @@ attention). Moving token selection and re-embedding onto the GPU initially
 costs \SI{472.1}{ms} (\SI{1.128}{s/tok} total); resident lifts, direct
 single-PBS normalization, $k_\ell=2$ multi-LUT PBS, and the 28,643-node CUDA
 graph reduce argmax $1.76\times$ to \SI{268.9}{ms}, achieving
-\SI{945.65}{ms/tok} (1.057\tok) in compact mode—only 34\% slower than
+\SI{945.65}{ms/tok} (1.057\tok) in compact mode---only 34\% slower than
 same-host interactive 8-stage decoding while eliminating all per-token round
 trips. Steady arena footprint is \SI{167.60}{GiB} (peak \SI{168.13}{GiB},
 leaving over \SI{10}{GiB} headroom), and sequential prefill takes
@@ -136,7 +136,7 @@ FP64 on \LargeFheFpPct\% (\LargeFheFpCI, $\mathrm{KL}=\LargeFheFpKL$), closely
 tracking plaintext BF16's \LargeBfFpPct\% (\LargeBfFpCI) with overlapping 95\%
 Wilson intervals. Second, pure cryptographic and argmax error against
 \code{poly} is only \LargeFhePolyPct\% ($\mathrm{KL}=\LargeFhePolyKL$,
-$\max\Delta=\LargeFhePolyMaxGap$, zero disagreements $\ge 0.15$ logits)—confirming
+$\max\Delta=\LargeFhePolyMaxGap$, zero disagreements $\ge 0.15$ logits)---confirming
 that polynomial approximation ($\mathrm{KL}=\LargePolyFpKL$) accounts for over
 two-thirds of total divergence and encrypted argmax introduces zero glitches.
 Third, in \emph{free-running} 128-token generation against FP64, \sys
@@ -178,7 +178,7 @@ token ($\approx 0.30$; Figure~\ref{fig:glitch}). Refitting the startup table to
 $0.80\cdot\softplus(14t)/14$ on $t\in[-1.50,+1.30]$ widens safe coverage to
 $z\in[-30.0,+31.6]$ (cliff $-31.7\sigma$), drops $P(-18.13)^2$ by
 $7.7\times 10^6\times$ to $7.4\times 10^{-8}$, and lowers peak Round-0 norm
-$S_{2,r0}$ from $2.83$ to $1.19$—with \emph{zero} binary edits, latency
+$S_{2,r0}$ from $2.83$ to $1.19$---with \emph{zero} binary edits, latency
 overhead, or VRAM change.
 
 Live B200 validation with the widened table passes 698/698 tie-stress rows
@@ -262,7 +262,7 @@ takes \SI{11.74}{s}, BOS-isolated \code{SwiGLU} \SI{2.14}{s}, batched RMSNorm
 \SI{1.43}{s}, and 1,536-page GV KV export \SI{3.76}{s}. End-to-end 128-token
 encrypted prefill finishes in \textbf{\SI{46.86}{s}} (\SI{1.09}{s} 128-token
 embedding + \SI{45.42}{s} 32 layers + \SI{0.35}{s} final RMSNorm, 128K LM
-head, and logit pack)—$1.85\times$ faster than sequential and faster than
+head, and logit pack)---$1.85\times$ faster than sequential and faster than
 Perseus's \SI{54.8}{s}.
 
 In the single-process joint server, Phase~1 performs batched $K=16$

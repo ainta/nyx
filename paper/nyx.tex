@@ -30,7 +30,7 @@
 
 \begin{document}
 
-\title[Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second]{Nyx: Non-Interactive Homomorphic Inference Above 1 Token/Second\\ for Frozen Llama-3.1-8B-Instruct on a Single GPU}
+\title[Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference]{Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU}
 
 \author{Sunghyeon Jo}
 \affiliation{%
@@ -55,7 +55,7 @@ rotations, while bootstrap collapse shrinks refreshes from 214 to 66 per token
 without degrading 8-stage attention fidelity. To close the generation loop with
 zero client round-trips, \sys pairs CKKS concentration with a discrete TFHE
 programmable-bootstrap descent and quarter tournament captured in one
-28,643-node CUDA graph (\SI{268.9}{ms}—$17.1\times$ faster than CutMax while
+28,643-node CUDA graph (\SI{268.9}{ms}---$17.1\times$ faster than CutMax while
 guaranteeing deterministic tie-breaking). End-to-end, \sys achieves
 \SI{945.65}{ms/tok} (1.057\tok) on a single NVIDIA B200 with client-held secret
 keys, \SI{7.70}{GB} of per-client public evaluation keys (zero extra CKKS
@@ -67,7 +67,7 @@ the Homomorphic Encryption Standard (\code{BDGL16} $\ge 129.3$\,bits, and
 active server under IND-CPA, we prove that early end-of-sequence termination
 creates a 420-request key-recovery oracle, establishing fixed-length execution
 as a cryptographic necessity. Finally, we integrate continuous 32-layer zero-shortcut batched 128-token
-encrypted prefill (\SI{46.9}{s} end-to-end on one B200—$1.85\times$ faster than
+encrypted prefill (\SI{46.9}{s} end-to-end on one B200---$1.85\times$ faster than
 sequential and faster than Perseus's \SI{54.8}{s}) with a single-process
 in-VRAM homomorphic KV-cache handoff (\SI{7.07}{ms} device-to-device, zero disk
 I/O), completing full joint $128\to 32$ non-interactive generation in

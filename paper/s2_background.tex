@@ -73,8 +73,8 @@ broken~\cite{guo24}).
 
 Crucially, an adversary need not see raw decrypted values to mount key
 recovery. In a \emph{reaction attack}~\cite{hall99,bleichenbacher98,vaudenay02},
-observing even a single bit of client behaviour—an early hang-up, abort, or
-retry—suffices to recover TFHE~\cite{chaturvedi24} and
+observing even a single bit of client behaviour---an early hang-up, abort, or
+retry---suffices to recover TFHE~\cite{chaturvedi24} and
 CKKS~\cite{bian26reaction} keys. IND-CPA therefore protects an FHE inference
 deployment only when the client's externally visible behaviour is independent
 of every decrypted value (\S\ref{sec:security}).

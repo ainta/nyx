@@ -48,8 +48,8 @@ naive hybrid CKKS/TFHE integration risks inflating per-client evaluation keys
 beyond single-GPU memory. Simultaneously, CKKS and PEGASUS-style CKKS-to-TFHE
 switching are IND-CPA secure, not \cpad
 secure~\cite{limicciancio21,cheon24exact,santato26}. Any externally visible
-client reaction to decrypted tokens—such as terminating a stream upon
-decrypting end-of-sequence or aborting on an out-of-range identifier—creates a
+client reaction to decrypted tokens---such as terminating a stream upon
+decrypting end-of-sequence or aborting on an out-of-range identifier---creates a
 key-recovery oracle~\cite{bian26reaction}.
 
 \begin{figure*}[t]
@@ -135,7 +135,7 @@ hardware. We make four contributions:
   and outperforms plaintext BF16 in free-running FP64 parity
   (\LargeFrFhePct\% vs.\ \LargeFrBfPct\%). We further integrate continuous
   32-layer zero-shortcut batched 128-token encrypted prefill (\SI{46.9}{s}
-  end-to-end, \SI{143.7}{GiB} VRAM—faster than Perseus's \SI{54.8}{s}) with a
+  end-to-end, \SI{143.7}{GiB} VRAM---faster than Perseus's \SI{54.8}{s}) with a
   single-process in-VRAM homomorphic KV-cache handoff (\SI{7.07}{ms} D2D, zero
   disk I/O) directly into \sys's non-interactive decoder (\SI{80.6}{s} full
   joint $128\to 32$, 79/79 verbatim BF16 parity).

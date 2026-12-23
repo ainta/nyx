@@ -113,7 +113,7 @@ zero-mask ciphertexts decrypting under any key to bits of an EOS token ID,
 while the 17th sets its mask to a scaled $j$-th unit vector and body chosen so
 it decrypts to the final EOS bit if and only if bit $j$ of $\slwe$ equals 1.
 Because the client keeps reading until the first EOS token, one request tests
-consecutive key bits up to the first `1' bit—recovering 2 bits per request in
+consecutive key bits up to the first `1' bit---recovering 2 bits per request in
 expectation, or the entire 840-bit binary key $\slwe$ in roughly 420 requests.
 With $\slwe$, A2 decrypts every past and future output token for that client.
 This reaction attack~\cite{hall99,chaturvedi24,bian26reaction} needs no noise
