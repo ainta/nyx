@@ -4,7 +4,7 @@
 
 **Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) · [arXiv:2612.41522](https://arxiv.org/abs/2612.41522) — *Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU* (Sunghyeon Jo, QED)
 
-**Project site:** [ainta.github.io/nyx](https://ainta.github.io/nyx) · [GitHub](https://github.com/ainta/nyx)
+**Project site:** [ainta.org/nyx](https://ainta.org/nyx/) · [GitHub](https://github.com/ainta/nyx) · [Bel-0 Comparison](docs/comparisons/bel0.md) · [Model Portability](docs/model_extensibility.md)
 
 ---
 
@@ -77,15 +77,20 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 ## System Comparison
 
 <!-- BEGIN GENERATED SYSTEM COMPARISON -->
-| System | Model | Hardware | Prefill / TTFT | Decode | Rounds | Keys | Availability |
+| System | Model | Hardware | Prefill / TTFT | Decode / Argmax | Rounds | Keys | Availability |
 |---|---|---|---:|---:|---:|---|---|
-| Nyx | Llama-3.1-8B-Instruct | 1× NVIDIA B200 | 46.86 s | 1.057 tok/s (945.65 ms/tok) | 0 | Per-client public evaluation keys (7.7 GB) | source available |
-| Bel-0 | Llama-3.1-8B | 8× NVIDIA B200 | 4.8 s | 1.7 tok/s (588.24 ms/tok) | 0 | Shared preview key (45 GB) | public report / preview |
-| Perseus | Llama-3-8B | 1× RTX PRO 6000 | 54.8 s | — | 1 | Per-client | source available |
+| **Nyx (ours)** | **Llama-3.1-8B-Instruct** | **1× NVIDIA B200** | **46.9 s (128t prefill)** | **1.057 tok/s (0.946 s/tok)** | **0** | **7.70 GB per client** | **source available** |
+| Bel-0 | Llama-3.1-8B | 8× NVIDIA B200 | 4.8 s (TTFT) | 1.7 tok/s (0.59 s/tok) | 0 | ≈45 GB shared preview | closed preview |
+| Perseus | Llama-3-8B | 1× RTX PRO 6000 | 54.8 s (128t prefill) | 6.11–7.80 s/tok | 1/tok | Per-client | source available |
+| Sylph | Llama-3-8B | 8× RTX PRO 6000 | 20 s (128t prefill) | 18 s/tok† | 1/tok | — | closed |
+| Cachemir | Llama-3-8B | 1× A100 | — | 97 s/tok† | 1/tok | — | partial |
+| **Nyx argmax (ours)** | **128K vocab (tie-safe)** | **1× NVIDIA B200** | — | **0.269 s (tie-safe)** | **0** | **0 extra CKKS rots** | **source available** |
+| CutMax | 152K vocab (continuous) | 1× H100 | — | 4.61 s (continuous) | 0 | — | open |
+| NEXUS | 128K vocab | 4× A100 | — | 162.8 s (5.09 s amort.) | 0 | — | open |
 
-Bel-0 leads aggregate decode throughput and reported first-token latency with eight B200s. Nyx leads the single-B200 comparison with 1.057 tok/s, per-client keys, zero client rounds, and source availability.
+*†Composed from per-block timings. Hardware configurations differ across systems.*
 
-See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for definitions, source links, and hardware caveats.
+Nyx reaches **1.057 tok/s** on **1× B200** with zero client rounds and **7.70 GB** per-client keys. Bel-0 reaches **1.7 tok/s** on **8× B200** with a **4.8 s** first token and a shared `≈45 GB` preview key. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.
 <!-- END GENERATED SYSTEM COMPARISON -->
 
 ## Quickstart
@@ -159,7 +164,10 @@ nyx/
 │   ├── arg_rots.json           #   Audited 48 argmax rotation steps (strict subset of 71 decoder rots)
 │   └── plans/                  #   Weight-free decoder schedules & export calibrations (gm/share/gs/gi/hs/calib/results)
 ├── eval/                       #   Benchmark launcher (run_suite.py) and FP64/FP32/BF16/poly scorers
-├── scripts/                    #   build.sh, start_client.sh, stop_client.sh, run_demo.sh, audit_release.py
+├── data/                       #   Canonical public benchmark & comparison JSON (public_systems.json)
+├── docs/                       #   Bel-0 methodology comparison (comparisons/bel0.md) & model portability guide
+├── site/                       #   Static project website deployed to https://ainta.org/nyx/
+├── scripts/                    #   build.sh, run_demo.sh, render_comparison.py, audit_release.py
 ├── BENCHMARKS.md               #   Complete live B200 measurements, 25.6K audit, prefill32, and ablations
 ├── SECURITY.md                 #   128-bit Lattice Estimator audit, noise margins, and reaction-oracle proof
 ├── ATTRIBUTION.md              #   Upstream Perseus credit and diff inventory

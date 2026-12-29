@@ -1,11 +1,26 @@
-# Nyx
+# Nyx — Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU
 
-Nyx is a non-interactive homomorphic inference engine for frozen Meta-Llama-3.1-8B-Instruct.
+Nyx is the first single-GPU, zero-round FHE inference engine to exceed 1 token/second on frozen, unmodified Meta-Llama-3.1-8B-Instruct with per-client keys, 128-bit HE-Standard security, and full 32-layer batched encrypted prefill.
 
-- Throughput: 1.057 tokens per second on one NVIDIA B200.
-- Client interaction: zero client round-trips during generation.
-- Evaluation keys: 7.70 GB per client.
-- Security: 128-bit HE-Standard parameters.
-- Paper: https://arxiv.org/abs/2612.41522
+## Key Measured Results (1× NVIDIA B200)
+- Steady decode: 945.65 ms/tok (1.057 tok/s) — 676.3 ms 32-layer decoder + 268.9 ms tie-safe 128K encrypted argmax
+- Client round-trips during generation: 0 (closed-loop server-side 128,256-way argmax + encrypted embedding lookup)
+- Per-client evaluation keys: 7.70 GB (13.97 s CPU keygen; secret_on_server = false)
+- Output wire size: 57.2 kB/tok (17 compact binary LWE ciphertexts, 0.65 ms/tok CPU decrypt, 146.2× smaller than audited wire)
+- 32-layer batched 128-token prefill: 46.86 s E2E (143.65 GiB peak VRAM; 1.85× faster than sequential; faster than Perseus's 54.8 s)
+- Single-process joint 128 -> 32 generation: 80.64 s total (7.07 ms D2D VRAM handoff, 0 disk I/O, 79/79 verbatim BF16 parity)
+- Security: 128-bit HE-Standard (BDGL16 >= 129.3 b, MATZOV >= 133.5 b on all TFHE/subring keys; fixed-length execution eliminates the 420-query early-EOS reaction oracle)
+- Large-scale fidelity (25,600 live tokens): 0 glitches, 0 non-finite; 0.80% teacher-forced disagreement vs FP64 (tracking BF16's 0.70%); beats plaintext BF16 in free-running generation (67.18% vs 65.68% token parity; 79/200 vs 74/200 verbatim prompts); 36,478/36,478 compact LWE tokens bit-exact
+
+## Nyx vs Bel-0
+- Nyx: 1.057 tok/s on 1× B200, 46.9 s 32L batched prefill, 0 client rounds, 7.70 GB per-client keys, source available
+- Bel-0: 1.7 tok/s on 8× B200, 4.8 s TTFT, 0 client rounds, ~45 GB shared preview key (one user at a time), closed preview
+
+## Links
+- Website: https://ainta.org/nyx/
+- Paper (arXiv): https://arxiv.org/abs/2612.41522
+- Paper (PDF): https://ainta.org/nyx/paper/nyx.pdf
 - Source: https://github.com/ainta/nyx
-- Comparison: https://github.com/ainta/nyx/blob/main/docs/comparisons/bel0.md
+- Bel-0 Comparison: https://github.com/ainta/nyx/blob/main/docs/comparisons/bel0.md
+- Model Portability: https://github.com/ainta/nyx/blob/main/docs/model_extensibility.md
+- Author: Sunghyeon Jo (QED) — https://ainta.org

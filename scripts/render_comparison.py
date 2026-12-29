@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Render the canonical public comparison data into README and the static site."""
+"""Render canonical comparison data from data/public_systems.json into README.md and site/js/comparison_data.js."""
 from __future__ import annotations
+
+import argparse
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,52 +15,74 @@ START = "<!-- BEGIN GENERATED SYSTEM COMPARISON -->"
 END = "<!-- END GENERATED SYSTEM COMPARISON -->"
 
 
-def fmt(value, suffix=""):
-    if value is None:
-        return "—"
-    if isinstance(value, float):
-        value = f"{value:.3f}".rstrip("0").rstrip(".")
-    return f"{value}{suffix}"
-
-
-def render_markdown(systems):
+def render_markdown(payload: dict) -> str:
+    systems = payload["systems"]
+    argmax_systems = payload.get("argmax_systems", [])
     lines = [
         START,
-        "| System | Model | Hardware | Prefill / TTFT | Decode | Rounds | Keys | Availability |",
+        "| System | Model | Hardware | Prefill / TTFT | Decode / Argmax | Rounds | Keys | Availability |",
         "|---|---|---|---:|---:|---:|---|---|",
     ]
     for s in systems:
-        prefill = fmt(s.get("first_token_s"), " s")
-        decode = fmt(s.get("decode_tok_s"), " tok/s")
-        if s.get("decode_ms_per_tok"):
-            decode += f" ({fmt(s['decode_ms_per_tok'])} ms/tok)"
-        lines.append(
-            f"| {s['name']} | {s['model']} | {s['hardware']} | {prefill} | {decode} | "
-            f"{fmt(s.get('client_rounds'))} | {s.get('key_model', '—')}" 
-            f"{(' (' + fmt(s.get('eval_key_gb')) + ' GB)') if s.get('eval_key_gb') else ''} | {s.get('availability', '—')} |"
-        )
+        bold = s["id"] == "nyx"
+        name = f"**{s['name']}**" if bold else s["name"]
+        model = f"**{s['model']}**" if bold else s["model"]
+        hw = f"**{s['hardware']}**" if bold else s["hardware"]
+        prefill = f"**{s['first_token_display']}**" if bold else s["first_token_display"]
+        decode = f"**{s['decode_display']}**" if bold else s["decode_display"]
+        rounds = f"**{s['rounds_display']}**" if bold else s["rounds_display"]
+        keys = f"**{s['key_display']}**" if bold else s["key_display"]
+        avail = f"**{s['availability']}**" if bold else s["availability"]
+        lines.append(f"| {name} | {model} | {hw} | {prefill} | {decode} | {rounds} | {keys} | {avail} |")
+
+    for a in argmax_systems:
+        bold = a["id"] == "nyx_argmax"
+        name = f"**{a['name']}**" if bold else a["name"]
+        model = f"**{a['model']}**" if bold else a["model"]
+        hw = f"**{a['hardware']}**" if bold else a["hardware"]
+        disp = f"**{a['display']}**" if bold else a["display"]
+        rounds = f"**{a['rounds_display']}**" if bold else a["rounds_display"]
+        keys = f"**{a['key_display']}**" if bold else a["key_display"]
+        avail = f"**{a['availability']}**" if bold else a["availability"]
+        lines.append(f"| {name} | {model} | {hw} | — | {disp} | {rounds} | {keys} | {avail} |")
+
     lines.extend([
         "",
-        "Bel-0 leads aggregate decode throughput and reported first-token latency with eight B200s. Nyx leads the single-B200 comparison with 1.057 tok/s, per-client keys, zero client rounds, and source availability.",
+        "*†Composed from per-block timings. Hardware configurations differ across systems.*",
         "",
-        "See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for definitions, source links, and hardware caveats.",
+        "Nyx reaches **1.057 tok/s** on **1× B200** with zero client rounds and **7.70 GB** per-client keys. Bel-0 reaches **1.7 tok/s** on **8× B200** with a **4.8 s** first token and a shared `≈45 GB` preview key. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.",
         END,
     ])
     return "\n".join(lines)
 
 
-def main():
-    payload = json.loads(DATA.read_text())
-    README_text = README.read_text()
-    block = render_markdown(payload["systems"])
-    if START in README_text and END in README_text:
-        before = README_text.split(START, 1)[0]
-        after = README_text.split(END, 1)[1]
-        README.write_text(before + block + after)
-    else:
-        raise SystemExit("README markers missing")
-    SITE_DATA.write_text("window.NYX_COMPARISON = " + json.dumps(payload, indent=2) + ";\n")
-    print(f"Rendered {len(payload['systems'])} systems to README.md and {SITE_DATA.relative_to(ROOT)}")
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="Exit non-zero if generated files are out of date.")
+    args = ap.parse_args()
+
+    payload = json.loads(DATA.read_text(encoding="utf-8"))
+    readme_text = README.read_text(encoding="utf-8")
+    if START not in readme_text or END not in readme_text:
+        raise SystemExit("README comparison markers missing")
+
+    new_readme = readme_text.split(START, 1)[0] + render_markdown(payload) + readme_text.split(END, 1)[1]
+    new_site_data = "// Auto-generated by scripts/render_comparison.py from data/public_systems.json\nwindow.NYX_COMPARISON = " + json.dumps(payload, indent=2, ensure_ascii=False) + ";\n"
+
+    if args.check:
+        ok = True
+        if readme_text != new_readme:
+            print("OUT OF DATE: README.md", file=sys.stderr)
+            ok = False
+        if not SITE_DATA.exists() or SITE_DATA.read_text(encoding="utf-8") != new_site_data:
+            print(f"OUT OF DATE: {SITE_DATA.relative_to(ROOT)}", file=sys.stderr)
+            ok = False
+        sys.exit(0 if ok else 1)
+
+    README.write_text(new_readme, encoding="utf-8")
+    SITE_DATA.parent.mkdir(parents=True, exist_ok=True)
+    SITE_DATA.write_text(new_site_data, encoding="utf-8")
+    print(f"Rendered {len(payload['systems'])} LLM systems + {len(payload.get('argmax_systems', []))} argmax systems.")
 
 
 if __name__ == "__main__":
