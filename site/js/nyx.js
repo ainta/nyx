@@ -27,7 +27,7 @@
   renderBars("decode-chart", [
     { name: "Bel-0", gpu: bel0_8?.gpu_badge || "8× B200", v: bel0_8?.decode_tok_s || 1.7, val: "1.700 tok/s", note: "0.59 s/tok", nyx: false },
     { name: "Nyx (ours)", gpu: nyx?.gpu_badge || "1× B200", v: nyx?.decode_tok_s || 1.057, val: "1.057 tok/s", note: "0.946 s/tok", nyx: true },
-    { name: "Bel-0 (measured)", gpu: bel0_1?.gpu_badge || "1× B200", v: bel0_1?.decode_tok_s || 0.719, val: "0.719 tok/s", note: "1.39 s/tok · Fig. 9", nyx: false },
+    { name: "Bel-0 (measured)", gpu: bel0_1?.gpu_badge || "1× B200", v: bel0_1?.decode_tok_s || 0.719, val: "0.719 tok/s", note: "1.39 s/tok", nyx: false },
     { name: "Perseus (latest)", gpu: pers_b200?.gpu_badge || "1× B200", v: pers_b200?.decode_tok_s || 0.417, val: "0.417 tok/s", note: "2.40 s/tok", nyx: false },
     { name: "Perseus (latest)", gpu: pers_6000?.gpu_badge || "1× RTX PRO 6000", v: pers_6000?.decode_tok_s || 0.337, val: "0.337 tok/s", note: "2.97 s/tok", nyx: false }
   ], 1.75);
