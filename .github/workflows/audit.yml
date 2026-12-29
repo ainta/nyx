@@ -1,0 +1,26 @@
+name: Release audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Regenerate comparison data
+        run: python3 scripts/render_comparison.py
+      - name: Check generated files are current
+        run: git diff --exit-code
+      - name: Run release audit
+        run: python3 scripts/audit_release.py
