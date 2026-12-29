@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/nyx.css?v=6">
+  <link rel="stylesheet" href="css/nyx.css?v=7">
 </head>
 <body>
   <header class="topbar">
@@ -45,36 +45,13 @@
       <p class="byline">Sunghyeon Jo · QED · Dec 23, 2026 · <a href="https://arxiv.org/abs/2612.41522">arXiv:2612.41522</a></p>
       <h1>Encrypted Llama-3.1-8B at <span>1.057 tok/s</span> on one B200.</h1>
       <p class="lede">
-        Sub-second, zero-round homomorphic inference on frozen 8B weights—with 7.70 GB per-client keys, 57.2 kB/tok encrypted output, 46.9 s 32-layer batched prefill, and 128-bit security.
+        Sub-second, non-interactive homomorphic inference of Llama-3.1-8B, 128-bit security.
       </p>
       <div class="actions">
         <a class="btn btn-primary" href="https://arxiv.org/abs/2612.41522">Read Paper</a>
         <a class="btn btn-ghost" href="paper/nyx.pdf">PDF</a>
         <a class="btn btn-ghost" href="https://github.com/ainta/nyx">GitHub</a>
       </div>
-
-      <dl class="kpis">
-        <div>
-          <dt>Decode (1× B200)</dt>
-          <dd>1.057 tok/s</dd>
-          <span>945.65 ms/tok</span>
-        </div>
-        <div>
-          <dt>Client rounds</dt>
-          <dd>0</dd>
-          <span>Closed-loop 128K argmax</span>
-        </div>
-        <div>
-          <dt>Per-client keys</dt>
-          <dd>7.70 GB</dd>
-          <span>5.8× smaller than Bel-0</span>
-        </div>
-        <div>
-          <dt>32L prefill (128t)</dt>
-          <dd>46.9 s</dd>
-          <span>80.6 s joint 128 → 32</span>
-        </div>
-      </dl>
     </section>
 
     <!-- Nyx vs Bel-0 & Perseus -->
@@ -249,7 +226,7 @@
     </div>
   </footer>
 
-  <script src="js/comparison_data.js?v=6"></script>
-  <script src="js/nyx.js?v=6"></script>
+  <script src="js/comparison_data.js?v=7"></script>
+  <script src="js/nyx.js?v=7"></script>
 </body>
 </html>
