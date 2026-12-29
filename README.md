@@ -80,17 +80,19 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 | System | Model | Hardware | Prefill / TTFT | Decode / Argmax | Rounds | Keys | Availability |
 |---|---|---|---:|---:|---:|---|---|
 | **Nyx (ours)** | **Llama-3.1-8B-Instruct** | **1× NVIDIA B200** | **46.9 s (128t prefill)** | **1.057 tok/s (0.946 s/tok)** | **0** | **7.70 GB per client** | **source available** |
-| Bel-0 | Llama-3.1-8B | 8× NVIDIA B200 | 4.8 s (TTFT) | 1.7 tok/s (0.59 s/tok) | 0 | ≈45 GB shared preview | closed preview |
-| Perseus | Llama-3-8B | 1× RTX PRO 6000 | 54.8 s (128t prefill) | 6.11–7.80 s/tok | 1/tok | Per-client | source available |
+| Bel-0 (1× B200) | Llama-3.1-8B | 1× NVIDIA B200 | — | 0.72 tok/s (1.39 s/tok) | 0 | ≈45 GB shared preview | closed preview |
+| Bel-0 (8× B200) | Llama-3.1-8B | 8× NVIDIA B200 | 4.8 s (TTFT) | 1.7 tok/s (0.59 s/tok) | 0 | ≈45 GB shared preview | closed preview |
+| Perseus (latest) | Llama-3.1-8B | 1× NVIDIA B200 | 31.1 s (128t prefill) | 0.417 tok/s (2.40 s/tok) | 0* | Per-client | source available |
+| Perseus (latest) | Llama-3.1-8B | 1× RTX PRO 6000 | 45.2 s (128t prefill) | 0.337 tok/s (2.97 s/tok) | 0 | Per-client | source available |
 | Sylph | Llama-3-8B | 8× RTX PRO 6000 | 20 s (128t prefill) | 18 s/tok† | 1/tok | — | closed |
 | Cachemir | Llama-3-8B | 1× A100 | — | 97 s/tok† | 1/tok | — | partial |
 | **Nyx argmax (ours)** | **128K vocab (tie-safe)** | **1× NVIDIA B200** | — | **0.269 s (tie-safe)** | **0** | **0 extra CKKS rots** | **source available** |
 | CutMax | 152K vocab (continuous) | 1× H100 | — | 4.61 s (continuous) | 0 | — | open |
 | NEXUS | 128K vocab | 4× A100 | — | 162.8 s (5.09 s amort.) | 0 | — | open |
 
-*†Composed from per-block timings. Hardware configurations differ across systems.*
+*†Composed from per-block timings. \*Latest upstream Perseus (`0f09a462`, Dec 29, 2026) adds encrypted argmax on single-GPU Llama decode; Nyx builds on earlier pinned commit `d9783ed8`.*
 
-Nyx reaches **1.057 tok/s** on **1× B200** with zero client rounds and **7.70 GB** per-client keys. Bel-0 reaches **1.7 tok/s** on **8× B200** with a **4.8 s** first token and a shared `≈45 GB` preview key. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.
+On **1× B200**, Nyx reaches **1.057 tok/s** (`0.946 s/tok`)—**1.47× faster** than Bel-0's measured 1× B200 datapoint (`0.72 tok/s` / `1.39 s/tok`, Fig. 9) and **2.54× faster** than Perseus's latest 1× B200 result (`0.417 tok/s` / `2.40 s/tok`). Bel-0 leads aggregate throughput (**1.7 tok/s**) and first-token latency (**4.8 s**) on **8× B200**. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.
 <!-- END GENERATED SYSTEM COMPARISON -->
 
 ## Quickstart

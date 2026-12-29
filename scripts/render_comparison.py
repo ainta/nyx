@@ -48,9 +48,9 @@ def render_markdown(payload: dict) -> str:
 
     lines.extend([
         "",
-        "*†Composed from per-block timings. Hardware configurations differ across systems.*",
+        "*†Composed from per-block timings. \*Latest upstream Perseus (`0f09a462`, Dec 29, 2026) adds encrypted argmax on single-GPU Llama decode; Nyx builds on earlier pinned commit `d9783ed8`.*",
         "",
-        "Nyx reaches **1.057 tok/s** on **1× B200** with zero client rounds and **7.70 GB** per-client keys. Bel-0 reaches **1.7 tok/s** on **8× B200** with a **4.8 s** first token and a shared `≈45 GB` preview key. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.",
+        "On **1× B200**, Nyx reaches **1.057 tok/s** (`0.946 s/tok`)—**1.47× faster** than Bel-0's measured 1× B200 datapoint (`0.72 tok/s` / `1.39 s/tok`, Fig. 9) and **2.54× faster** than Perseus's latest 1× B200 result (`0.417 tok/s` / `2.40 s/tok`). Bel-0 leads aggregate throughput (**1.7 tok/s**) and first-token latency (**4.8 s**) on **8× B200**. See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for full definitions and source links.",
         END,
     ])
     return "\n".join(lines)
