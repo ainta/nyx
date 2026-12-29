@@ -29,12 +29,6 @@
     { name: "Perseus", gpu: perseus?.gpu_badge || "1× RTX PRO 6000", v: perseus?.decode_tok_s || 0.164, val: "0.164 tok/s", nyx: false }
   ], 1.75);
 
-  renderBars("prefill-chart", [
-    { name: "Bel-0", gpu: bel0?.gpu_badge || "8× B200", v: bel0?.first_token_s || 4.8, val: "4.8 s", note: "TTFT", nyx: false },
-    { name: "Nyx (batched)", gpu: nyx?.gpu_badge || "1× B200", v: nyx?.first_token_s || 46.86, val: "46.9 s", note: "128t", nyx: true },
-    { name: "Perseus", gpu: perseus?.gpu_badge || "1× RTX PRO 6000", v: perseus?.first_token_s || 54.8, val: "54.8 s", note: "128t", nyx: false }
-  ], 60);
-
   const tbody = document.querySelector("#comparison-table tbody");
   if (tbody && SYSTEMS.length) {
     tbody.innerHTML = SYSTEMS.map(s => {
