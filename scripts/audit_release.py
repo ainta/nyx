@@ -41,7 +41,7 @@ FORBIDDEN_SUFFIXES = {
     ".sk", ".pem", ".key", ".keys", ".bank", ".safetensors",
     ".f32", ".f64", ".c64", ".c128",
 }
-ALLOWED_BINARY_GLOBS = ("paper/*.pdf",)
+ALLOWED_BINARY_GLOBS = ("paper/*.pdf", "site/assets/*.png")
 
 
 def is_allowed_binary(rel: Path) -> bool:

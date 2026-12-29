@@ -1,0 +1,11 @@
+# Nyx
+
+Nyx is a non-interactive homomorphic inference engine for frozen Meta-Llama-3.1-8B-Instruct.
+
+- Throughput: 1.057 tokens per second on one NVIDIA B200.
+- Client interaction: zero client round-trips during generation.
+- Evaluation keys: 7.70 GB per client.
+- Security: 128-bit HE-Standard parameters.
+- Paper: https://arxiv.org/abs/2612.41522
+- Source: https://github.com/ainta/nyx
+- Comparison: https://github.com/ainta/nyx/blob/main/docs/comparisons/bel0.md

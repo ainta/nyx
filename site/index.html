@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nyx — 1.057 tok/s encrypted Llama on one B200</title>
+  <meta name="description" content="Nyx is a zero-round homomorphic inference engine for frozen Llama-3.1-8B-Instruct running at 1.057 tokens per second on one NVIDIA B200.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Nyx — encrypted Llama at 1.057 tok/s on one B200">
+  <meta property="og:description" content="Zero client rounds. Per-client keys. 128-bit HE-Standard security. Source available.">
+  <meta property="og:image" content="assets/og-card.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/favicon.svg">
+  <link rel="stylesheet" href="css/nyx.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top"><span class="brand-mark">N</span> NYX</a>
+    <nav>
+      <a href="#comparison">Compare</a>
+      <a href="#engine">Engine</a>
+      <a href="#security">Security</a>
+      <a href="#quickstart">Quickstart</a>
+      <a class="nav-button" href="https://github.com/ainta/nyx">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero shell">
+      <div class="hero-copy">
+        <p class="eyebrow">NON-INTERACTIVE FHE INFERENCE · ARXIV 2612.41522</p>
+        <h1>Encrypted Llama at <span>1.057 tok/s</span> on one B200.</h1>
+        <p class="lede">Nyx runs frozen Llama-3.1-8B-Instruct through a complete 32-layer homomorphic pipeline with zero client round-trips and per-client evaluation keys.</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/ainta/nyx">View source</a>
+          <a class="button secondary" href="https://arxiv.org/abs/2612.41522">Read the paper</a>
+        </div>
+        <p class="micro">Single NVIDIA B200 · 128-bit HE-Standard · source available</p>
+      </div>
+      <div class="hero-panel">
+        <div class="terminal-head"><span></span><span></span><span></span><b>nyx / live receipt</b></div>
+        <div class="terminal-body">
+          <div><i>$</i> nyx decode --model llama-3.1-8b</div>
+          <div class="muted">hardware   NVIDIA B200 · 168.13 GiB peak</div>
+          <div class="muted">protocol   CKKS + TFHE · fixed-length execution</div>
+          <div class="success">decode     0.94565 s/token</div>
+          <div class="success">throughput 1.057 tokens/second</div>
+          <div class="muted">client     0 round-trips · 7.70 GB keys</div>
+          <div class="cursor">█</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="metrics shell" aria-label="Nyx metrics">
+      <div class="metric"><strong>1.057</strong><span>tok/s decode</span></div>
+      <div class="metric"><strong>0</strong><span>client rounds</span></div>
+      <div class="metric"><strong>7.70 GB</strong><span>per-client keys</span></div>
+      <div class="metric"><strong>57.2 kB</strong><span>wire per token</span></div>
+      <div class="metric"><strong>46.9 s</strong><span>32L batched prefill</span></div>
+      <div class="metric"><strong>128-bit</strong><span>HE-Standard</span></div>
+    </section>
+
+    <section id="comparison" class="section shell">
+      <div class="section-heading"><p class="eyebrow">SYSTEM COMPARISON</p><h2>Throughput follows the hardware configuration.</h2><p>Bel-0 leads aggregate throughput with eight B200s. Nyx delivers 1.057 tok/s on a single B200 with per-client keys and zero client rounds.</p></div>
+      <div class="compare-grid">
+        <article class="chart-card"><div class="card-head"><h3>Decode speed</h3><span>tokens / second</span></div><div id="decode-chart" class="bars"></div><p class="chart-note">Every bar includes its GPU count. FHE scaling is not linear across GPU partitions.</p></article>
+        <article class="chart-card"><div class="card-head"><h3>First token / prefill</h3><span>seconds</span></div><div id="prefill-chart" class="bars"></div><p class="chart-note">Nyx reports a 32-layer batched 128-token prefill. Bel-0 reports TTFT.</p></article>
+      </div>
+      <div class="table-wrap"><table id="comparison-table"><thead><tr><th>System</th><th>Model</th><th>Hardware</th><th>Decode</th><th>First token</th><th>Rounds</th><th>Keys</th></tr></thead><tbody></tbody></table></div>
+      <p class="source-line">Bel-0 source <a href="https://bel.belfortlabs.com/about/Introducing-Bel-0.pdf">Introducing Bel-0</a> · Nyx source <a href="https://arxiv.org/abs/2612.41522">arXiv:2612.41522</a> · <a href="https://github.com/ainta/nyx/blob/main/docs/comparisons/bel0.md">comparison notes</a></p>
+    </section>
+
+    <section id="engine" class="section shell split-section">
+      <div class="section-heading"><p class="eyebrow">ENGINE</p><h2>Breaking the memory wall.</h2><p>A direct B200 port of Perseus moved 9.48 TB of logical traffic per decode step. Nyx changes the ring, lift schedule, bootstrap count, and argmax path together.</p></div>
+      <div class="path-card"><div class="path-row"><span>Perseus B200 port</span><b>4.92 s</b><div class="track"><i style="width:100%"></i></div></div><div class="path-row"><span>Subring projections</span><b>1.36 s</b><div class="track"><i style="width:28%"></i></div></div><div class="path-row"><span>Bootstrap collapse</span><b>0.705 s</b><div class="track"><i style="width:14%"></i></div></div><div class="path-row active"><span>Nyx end to end</span><b>0.946 s</b><div class="track"><i style="width:19%"></i></div></div></div>
+      <div class="pill-grid"><div><b>214 → 66</b><span>bootstraps / token</span></div><div><b>25.2×</b><span>MLP speedup</span></div><div><b>268.9 ms</b><span>tie-safe 128K argmax</span></div><div><b>28,643</b><span>CUDA graph nodes</span></div></div>
+    </section>
+
+    <section id="security" class="section shell security-section">
+      <div class="section-heading"><p class="eyebrow">FIDELITY & SECURITY</p><h2>Measured on the live path.</h2></div>
+      <div class="security-grid"><article><div class="badge good">PASS</div><h3>25,600-token audit</h3><p>0 glitches and 0 non-finite values across the widened Chebyshev table. Compact LWE output was bit-exact for 36,478 of 36,478 audited bits.</p></article><article><div class="badge good">128 BITS</div><h3>HE-Standard parameters</h3><p>BDGL16 is at least 129.3 bits and MATZOV is at least 133.5 bits across active Nyx keys. Secret keys stay inside the trusted CPU client.</p></article><article><div class="badge blue">0 ROUNDS</div><h3>Closed-loop generation</h3><p>The server performs encrypted argmax and embedding lookup locally. Fixed-length execution keeps token length and timing independent of early EOS.</p></article></div>
+    </section>
+
+    <section id="quickstart" class="section shell quickstart">
+      <div class="section-heading"><p class="eyebrow">REPRODUCE</p><h2>Start from the source.</h2><p>Nyx bundles its patches, CUDA libraries, exporter, audit scripts, and paper source. The runtime uses a separate stock Perseus checkout and local model weights.</p></div>
+      <pre><code>git clone https://github.com/ainta/nyx.git
+cd nyx
+PERSEUS_DIR=/path/to/perseus WORK_DIR=./work bash scripts/build.sh all
+python3 export/export_llama31.py \
+  --model-dir /path/to/Meta-Llama-3.1-8B-Instruct \
+  --out-dir ./work/exported --bin-dir ./work/bin
+python3 scripts/audit_release.py</code></pre>
+      <div class="quick-links"><a href="https://github.com/ainta/nyx/blob/main/BENCHMARKS.md">Benchmarks</a><a href="https://github.com/ainta/nyx/blob/main/SECURITY.md">Security audit</a><a href="https://github.com/ainta/nyx/blob/main/docs/model_extensibility.md">Model portability</a><a href="https://github.com/ainta/nyx/blob/main/CITATION.cff">Cite Nyx</a></div>
+    </section>
+  </main>
+  <footer class="shell"><span>Nyx · QED · Sunghyeon Jo</span><span><a href="https://arxiv.org/abs/2612.41522">arXiv</a> · <a href="https://github.com/ainta/nyx">GitHub</a></span></footer>
+  <script src="js/comparison_data.js"></script>
+  <script src="js/nyx.js"></script>
+</body>
+</html>

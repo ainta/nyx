@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use Nyx, please cite the arXiv paper."
+title: "Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU"
+type: software
+version: 1.0.0
+date-released: 2026-12-29
+authors:
+  - family-names: Jo
+    given-names: Sunghyeon
+    affiliation: QED
+repository-code: https://github.com/ainta/nyx
+repository-artifact: https://github.com/ainta/nyx/releases/tag/v1.0.0
+url: https://arxiv.org/abs/2612.41522
+license: Apache-2.0
+keywords:
+  - homomorphic encryption
+  - FHE
+  - encrypted inference
+  - LLM
+  - CUDA
+  - B200
+abstract: "Nyx is a non-interactive homomorphic inference engine for frozen Llama-3.1-8B-Instruct that reaches 1.057 tokens per second on a single NVIDIA B200 with zero client round-trips."

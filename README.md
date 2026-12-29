@@ -2,7 +2,9 @@
 
 **The first single-GPU, zero-round homomorphic inference engine to exceed 1 token/second on frozen Llama-3.1-8B-Instruct with per-client keys, 128-bit security, and full 32-layer batched encrypted prefill.**
 
-**Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) — *Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU* (Sunghyeon Jo, QED)
+**Paper:** [`paper/nyx.pdf`](paper/nyx.pdf) · [arXiv:2612.41522](https://arxiv.org/abs/2612.41522) — *Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU* (Sunghyeon Jo, QED)
+
+**Project site:** [ainta.github.io/nyx](https://ainta.github.io/nyx) · [GitHub](https://github.com/ainta/nyx)
 
 ---
 
@@ -74,19 +76,17 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for the full 14-stage ablation, `698/698` t
 
 ## System Comparison
 
-| System | Model | Hardware | Prefill (`128t`) | Decode / Argmax | Rounds | Per-Client Keys | Availability |
+<!-- BEGIN GENERATED SYSTEM COMPARISON -->
+| System | Model | Hardware | Prefill / TTFT | Decode | Rounds | Keys | Availability |
 |---|---|---|---:|---:|---:|---|---|
-| Cachemir | Llama-3-8B | 1× A100 | — | `97 s/tok`† | `1/tok` | — | partial |
-| Sylph | Llama-3-8B | 8× RTX PRO 6000 | `20 s` | `18 s/tok`† | `1/tok` | — | closed |
-| Perseus | Llama-3-8B | 1× RTX PRO 6000 | `54.8 s` | `6.11–7.80 s/tok` | `1/tok` | per client | source avail. |
-| Bel-0 | Llama-3.1-8B | 8× B200 | `4.8 s` | `0.59 s/tok` (`1.7 tok/s`) | `0` | shared preview (`≈45 GB`) | closed |
-| **Nyx (ours)** | **Llama-3.1-8B** | **1× B200** | **`46.9 s`** (`86 s` seq.) | **`0.946 s/tok` (`1.057 tok/s`)** | **`0`** | **per client (`7.70 GB`)** | **source avail.** |
-| CutMax | 152K argmax | 1× H100 | — | `4.61 s` (continuous) | `0` | — | open |
-| **Nyx argmax** | **128K argmax** | **1× B200** | — | **`0.269 s` (tie-safe)** | **`0`** | **`0` extra CKKS rots** | **source avail.** |
+| Nyx | Llama-3.1-8B-Instruct | 1× NVIDIA B200 | 46.86 s | 1.057 tok/s (945.65 ms/tok) | 0 | Per-client public evaluation keys (7.7 GB) | source available |
+| Bel-0 | Llama-3.1-8B | 8× NVIDIA B200 | 4.8 s | 1.7 tok/s (588.24 ms/tok) | 0 | Shared preview key (45 GB) | public report / preview |
+| Perseus | Llama-3-8B | 1× RTX PRO 6000 | 54.8 s | — | 1 | Per-client | source available |
 
-*†Composed per-block timings. On a single B200, Nyx reaches `1.057 tok/s` with `5.8×` smaller per-client evaluation keys (`7.70 GB` vs `≈45 GB`) and `>5×` higher single-B200 throughput than Bel-0's multi-user estimate (`≈0.2 tok/s/user`).*
+Bel-0 leads aggregate decode throughput and reported first-token latency with eight B200s. Nyx leads the single-B200 comparison with 1.057 tok/s, per-client keys, zero client rounds, and source availability.
 
----
+See [`docs/comparisons/bel0.md`](docs/comparisons/bel0.md) for definitions, source links, and hardware caveats.
+<!-- END GENERATED SYSTEM COMPARISON -->
 
 ## Quickstart
 
@@ -172,7 +172,7 @@ nyx/
 ## Build Requirements & Roadmap
 
 - **Requirements:** 1× NVIDIA B200 (`sm_100a`, `≥ 178 GiB` VRAM), CUDA 12.8+, Rust 1.80+, `g++` + OpenSSL (`libcrypto`), a stock upstream [Perseus](https://github.com/gladia-research-group/perseus) checkout at `d9783ed8` (`BUSL-1.1`), and frozen `Meta-Llama-3.1-8B-Instruct` weights (`MODEL_DIR`). All `t1fi` Perseus patches, all 12 CUDA/C++ decoder libraries, CPU keygen/export tools, 32-layer batched prefill sources, weight-free calibration plans, Hugging Face weight exporter, and Lattice Estimator audit scripts are bundled directly in this repository.
-- **Roadmap:** Further `Lift_GU` compression (smaller MLP evaluation ring), LWE-packed prompt compression, and on-device multi-tenant key hot-swap.
+- **Roadmap:** Further `Lift_GU` compression (smaller MLP evaluation ring), LWE-packed prompt compression, on-device multi-tenant key hot-swap, and model portability. See [`docs/model_extensibility.md`](docs/model_extensibility.md).
 
 ---
 
@@ -180,9 +180,12 @@ nyx/
 
 ```bibtex
 @misc{jo2026nyx,
-  title       = {Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU},
-  author      = {Sunghyeon Jo},
-  institution = {QED},
-  year        = {2026}
+  title        = {Nyx: Sub-Second Non-Interactive Homomorphic LLM Inference on a Single GPU},
+  author       = {Sunghyeon Jo},
+  institution  = {QED},
+  year         = {2026},
+  eprint       = {2612.41522},
+  archivePrefix = {arXiv},
+  url          = {https://arxiv.org/abs/2612.41522}
 }
 ```
