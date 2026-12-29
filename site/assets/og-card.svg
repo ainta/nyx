@@ -1,60 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-  <rect width="1200" height="630" fill="#faf9f5"/>
+  <rect width="1200" height="630" fill="#ffffff"/>
+  <rect x="0" y="0" width="1200" height="6" fill="#1d4ed8"/>
 
-  <!-- Subtle top accent bar -->
-  <rect x="0" y="0" width="1200" height="6" fill="#0f4c81"/>
+  <text x="72" y="76" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="16" font-weight="600">NYX · ARXIV:2612.41522 · SUNGHYEON JO · QED</text>
 
-  <!-- Header metadata -->
-  <text x="72" y="74" fill="#0f4c81" font-family="IBM Plex Mono, Menlo, monospace" font-size="16" font-weight="600" letter-spacing="3">NYX · ARXIV:2612.41522</text>
-  <text x="1128" y="74" text-anchor="end" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="15" letter-spacing="1">SUNGHYEON JO · QED · 2026</text>
-  <line x1="72" y1="96" x2="1128" y2="96" stroke="#111418" stroke-opacity="0.14" stroke-width="1"/>
+  <text x="72" y="168" fill="#0f172a" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="56" font-weight="700" letter-spacing="-2">Encrypted Llama-3.1-8B at</text>
+  <text x="72" y="236" fill="#1d4ed8" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="56" font-weight="700" letter-spacing="-2">1.057 tok/s on one B200.</text>
 
-  <!-- Editorial serif title -->
-  <text x="72" y="176" fill="#111418" font-family="Georgia, Times New Roman, serif" font-size="56" font-weight="400" letter-spacing="-1">Encrypted Llama-3.1-8B at</text>
-  <text x="72" y="244" fill="#0f4c81" font-family="Georgia, Times New Roman, serif" font-size="56" font-weight="600" letter-spacing="-1">1.057 tok/s on a Single B200.</text>
+  <text x="72" y="288" fill="#334155" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22">Zero client rounds · 7.70 GB per-client keys · 46.9 s 32L prefill · 128-bit security · Source available</text>
 
-  <text x="72" y="294" fill="#39414d" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22">Zero client rounds · 7.70 GB per-client keys · 46.9 s 32L prefill · 128-bit security · Source available</text>
+  <rect x="72" y="336" width="1056" height="198" rx="12" fill="#f7f8fa" stroke="#e5e7eb" stroke-width="1.5"/>
+  <text x="104" y="374" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="13" font-weight="600">DECODE SPEED (GPU COUNT SHOWN)</text>
 
-  <!-- Quiet alabaster comparison figure box -->
-  <rect x="72" y="336" width="1056" height="202" rx="8" fill="#f2f1eb" stroke="#111418" stroke-opacity="0.13" stroke-width="1"/>
+  <text x="104" y="420" fill="#0f172a" font-family="Inter, sans-serif" font-size="18" font-weight="600">Bel-0</text>
+  <rect x="200" y="402" width="80" height="24" rx="5" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="240" y="418" text-anchor="middle" fill="#334155" font-family="JetBrains Mono, Menlo, monospace" font-size="12" font-weight="600">8× B200</text>
+  <rect x="298" y="407" width="340" height="14" rx="7" fill="#94a3b8"/>
+  <text x="654" y="420" fill="#334155" font-family="JetBrains Mono, Menlo, monospace" font-size="17" font-weight="600">1.700 tok/s</text>
 
-  <text x="104" y="372" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="12.5" font-weight="600" letter-spacing="1.4">RAW DECODE THROUGHPUT (GPU COUNT LABELED)</text>
+  <text x="104" y="466" fill="#1d4ed8" font-family="Inter, sans-serif" font-size="18" font-weight="700">Nyx</text>
+  <rect x="200" y="448" width="80" height="24" rx="5" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="240" y="464" text-anchor="middle" fill="#1d4ed8" font-family="JetBrains Mono, Menlo, monospace" font-size="12" font-weight="600">1× B200</text>
+  <rect x="298" y="453" width="211" height="14" rx="7" fill="#1d4ed8"/>
+  <text x="525" y="466" fill="#1d4ed8" font-family="JetBrains Mono, Menlo, monospace" font-size="17" font-weight="700">1.057 tok/s</text>
 
-  <!-- Bar 1: Bel-0 -->
-  <text x="104" y="416" fill="#39414d" font-family="Inter, -apple-system, sans-serif" font-size="17" font-weight="600">Bel-0</text>
-  <rect x="206" y="399" width="78" height="22" rx="4" fill="#ffffff" stroke="#111418" stroke-opacity="0.18"/>
-  <text x="245" y="414" text-anchor="middle" fill="#39414d" font-family="IBM Plex Mono, Menlo, monospace" font-size="12" font-weight="600">8× B200</text>
-  <rect x="302" y="403" width="338" height="14" rx="3" fill="#8b95a3"/>
-  <text x="656" y="416" fill="#39414d" font-family="IBM Plex Mono, Menlo, monospace" font-size="16" font-weight="600">1.700 tok/s</text>
+  <text x="104" y="510" fill="#64748b" font-family="Inter, sans-serif" font-size="17" font-weight="500">Perseus</text>
+  <rect x="200" y="492" width="80" height="24" rx="5" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="240" y="508" text-anchor="middle" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="12">1× B200</text>
+  <rect x="298" y="497" width="41" height="14" rx="7" fill="#cbd5e1"/>
+  <text x="355" y="510" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="16">0.203 tok/s (port)</text>
 
-  <!-- Bar 2: Nyx -->
-  <text x="104" y="462" fill="#0f4c81" font-family="Inter, -apple-system, sans-serif" font-size="17" font-weight="700">Nyx (ours)</text>
-  <rect x="206" y="445" width="78" height="22" rx="4" fill="#e6eff7" stroke="#0f4c81" stroke-opacity="0.4"/>
-  <text x="245" y="460" text-anchor="middle" fill="#0f4c81" font-family="IBM Plex Mono, Menlo, monospace" font-size="12" font-weight="600">1× B200</text>
-  <rect x="302" y="449" width="210" height="14" rx="3" fill="#0f4c81"/>
-  <text x="528" y="462" fill="#0f4c81" font-family="IBM Plex Mono, Menlo, monospace" font-size="16" font-weight="700">1.057 tok/s</text>
+  <line x1="812" y1="362" x2="812" y2="512" stroke="#e5e7eb" stroke-width="1.5"/>
+  <text x="844" y="374" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="13" font-weight="600">NYX ON 1× B200</text>
+  <text x="844" y="420" fill="#0f172a" font-family="JetBrains Mono, Menlo, monospace" font-size="21" font-weight="700">268.9 ms</text>
+  <text x="974" y="420" fill="#334155" font-family="Inter, sans-serif" font-size="15">128K argmax</text>
+  <text x="844" y="466" fill="#0f172a" font-family="JetBrains Mono, Menlo, monospace" font-size="21" font-weight="700">57.2 kB</text>
+  <text x="974" y="466" fill="#334155" font-family="Inter, sans-serif" font-size="15">wire / tok</text>
+  <text x="844" y="510" fill="#0f172a" font-family="JetBrains Mono, Menlo, monospace" font-size="21" font-weight="700">7.70 GB</text>
+  <text x="974" y="510" fill="#334155" font-family="Inter, sans-serif" font-size="15">per-client keys</text>
 
-  <!-- Bar 3: Perseus B200 port -->
-  <text x="104" y="508" fill="#646e7d" font-family="Inter, -apple-system, sans-serif" font-size="17" font-weight="500">Perseus</text>
-  <rect x="206" y="491" width="78" height="22" rx="4" fill="#ffffff" stroke="#111418" stroke-opacity="0.16"/>
-  <text x="245" y="506" text-anchor="middle" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="12">1× B200</text>
-  <rect x="302" y="495" width="40" height="14" rx="3" fill="#b4bcc8"/>
-  <text x="358" y="508" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="16">0.203 tok/s (port)</text>
-
-  <!-- Right summary column -->
-  <line x1="812" y1="360" x2="812" y2="514" stroke="#111418" stroke-opacity="0.12" stroke-width="1"/>
-  <text x="844" y="372" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="12.5" font-weight="600" letter-spacing="1.4">SINGLE-B200 RECEIPTS</text>
-
-  <text x="844" y="416" fill="#047857" font-family="IBM Plex Mono, Menlo, monospace" font-size="21" font-weight="600">268.9 ms</text>
-  <text x="968" y="416" fill="#39414d" font-family="Inter, -apple-system, sans-serif" font-size="15.5">128K argmax</text>
-
-  <text x="844" y="462" fill="#047857" font-family="IBM Plex Mono, Menlo, monospace" font-size="21" font-weight="600">57.2 kB</text>
-  <text x="968" y="462" fill="#39414d" font-family="Inter, -apple-system, sans-serif" font-size="15.5">output / token</text>
-
-  <text x="844" y="508" fill="#047857" font-family="IBM Plex Mono, Menlo, monospace" font-size="21" font-weight="600">67.18%</text>
-  <text x="968" y="508" fill="#39414d" font-family="Inter, -apple-system, sans-serif" font-size="15.5">FP64 parity</text>
-
-  <!-- Footer -->
-  <text x="72" y="586" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="15">ainta.org/nyx  ·  github.com/ainta/nyx</text>
-  <text x="1128" y="586" text-anchor="end" fill="#646e7d" font-family="IBM Plex Mono, Menlo, monospace" font-size="14">Bel-0: 1.7 tok/s on 8× B200 · Nyx: 1.057 tok/s on 1× B200</text>
+  <text x="72" y="586" fill="#64748b" font-family="JetBrains Mono, Menlo, monospace" font-size="15">ainta.org/nyx  ·  github.com/ainta/nyx</text>
 </svg>
