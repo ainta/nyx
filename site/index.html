@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/nyx.css?v=7">
+  <link rel="stylesheet" href="css/nyx.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -42,7 +42,6 @@
   <main id="top" class="wrap">
     <!-- Hero -->
     <section class="hero">
-      <p class="byline">Sunghyeon Jo · QED · Dec 23, 2026 · <a href="https://arxiv.org/abs/2612.41522">arXiv:2612.41522</a></p>
       <h1>Encrypted Llama-3.1-8B at <span>1.057 tok/s</span> on one B200.</h1>
       <p class="lede">
         Sub-second, non-interactive homomorphic inference of Llama-3.1-8B, 128-bit security.
@@ -71,24 +70,6 @@
         <div id="decode-chart" class="bars"></div>
       </div>
 
-      <div class="key-cards">
-        <div class="mini-card">
-          <span>Evaluation keys</span>
-          <strong>7.70 GB per client</strong>
-          <p>Bel-0 preview uses one ≈45 GB shared key serving one user at a time.</p>
-        </div>
-        <div class="mini-card">
-          <span>Client rounds</span>
-          <strong>0 rounds</strong>
-          <p>Closed-loop generation on both; Nyx outputs 57.2 kB/tok (17 LWE bits).</p>
-        </div>
-        <div class="mini-card">
-          <span>Availability</span>
-          <strong>Source available</strong>
-          <p>Full CUDA/Rust engine and scripts vs. Bel-0 closed preview. Both 128-bit.</p>
-        </div>
-      </div>
-
       <div class="table-wrap">
         <table id="comparison-table">
           <thead>
@@ -113,10 +94,6 @@
         <a href="https://arxiv.org/abs/2612.41522">arXiv:2612.41522</a> ·
         <a href="https://github.com/ainta/nyx/blob/main/docs/comparisons/bel0.md">Comparison notes</a>
       </p>
-      <details class="norm">
-        <summary>Per-GPU normalization note</summary>
-        <p>Dividing Bel-0's 1.7 tok/s by 8 GPUs gives ~0.21 tok/s/GPU (and Bel-0 Appendix Fig. 9 estimates ~0.2 tok/s/user under multi-tenant sharing), vs. Nyx's 1.057 tok/s on 1× B200. FHE scaling across GPUs is not linear.</p>
-      </details>
     </section>
 
     <!-- How It Works -->
@@ -162,21 +139,6 @@
             </div>
             <div class="bar-track"><div class="bar-fill" style="width:19.2%"></div></div>
           </div>
-        </div>
-      </div>
-
-      <div class="pillars">
-        <div>
-          <h3>Subring projections &amp; 66 lifts</h3>
-          <p>Factoring batch-1 QKV, O, and MLP layers into a 16× smaller ring eliminates full-ring rotations (25.2× faster MLP) and cuts bootstraps from 214 to 66 per token.</p>
-        </div>
-        <div>
-          <h3>268.9 ms tie-safe 128K argmax</h3>
-          <p>Hybrid CKKS + TFHE discrete descent in one 28,643-node CUDA graph (17.1× faster than CutMax, zero extra CKKS rotation keys) returning 17 compact LWE bits at 57.2 kB/tok.</p>
-        </div>
-        <div>
-          <h3>46.9 s prefill &amp; 25.6K-token fidelity</h3>
-          <p>Full 32-layer batched 128-token prefill with 7.07 ms in-VRAM handoff (80.6 s joint 128 → 32, 79/79 BF16 verbatim). Zero glitches across 25,600 live tokens, beating BF16 free-running FP64 parity (67.18% vs. 65.68%).</p>
         </div>
       </div>
 
@@ -226,7 +188,7 @@
     </div>
   </footer>
 
-  <script src="js/comparison_data.js?v=7"></script>
-  <script src="js/nyx.js?v=7"></script>
+  <script src="js/comparison_data.js?v=8"></script>
+  <script src="js/nyx.js?v=8"></script>
 </body>
 </html>

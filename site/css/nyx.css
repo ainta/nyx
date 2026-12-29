@@ -76,21 +76,6 @@ pre, code { font-family: var(--font-mono); }
   border-bottom: 1px solid var(--border);
 }
 
-.byline {
-  margin: 0 0 14px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink-3);
-}
-
-.byline a {
-  color: var(--accent);
-  font-family: var(--font-mono);
-  font-size: 13px;
-}
-
-.byline a:hover { text-decoration: underline; }
-
 .hero h1 {
   margin: 0 0 18px;
   font-size: clamp(36px, 5.2vw, 54px);
@@ -283,42 +268,6 @@ pre, code { font-family: var(--font-mono); }
 
 .bar-row.is-nyx .bar-fill { background: var(--accent); }
 
-/* 3 Contrast Cards */
-.key-cards {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
-  margin-bottom: 18px;
-}
-
-.mini-card {
-  background: #ffffff;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 16px 18px;
-}
-
-.mini-card span {
-  display: block;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-3);
-}
-
-.mini-card strong {
-  display: block;
-  margin: 4px 0 5px;
-  font-size: 16px;
-  color: var(--ink);
-}
-
-.mini-card p {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.48;
-  color: var(--ink-2);
-}
-
 /* Table */
 .table-wrap {
   overflow-x: auto;
@@ -376,37 +325,6 @@ tbody tr.is-nyx td:first-child { color: var(--accent); font-weight: 700; }
 }
 
 .note a:hover, .doc-row a:hover { text-decoration: underline; }
-
-.norm {
-  margin-top: 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-}
-
-.norm summary { cursor: pointer; font-weight: 600; color: var(--ink); width: fit-content; }
-.norm p { margin: 6px 0 0; max-width: 740px; }
-
-/* 3 Pillars */
-.pillars {
-  margin-top: 24px;
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 20px;
-}
-
-.pillars h3 {
-  margin: 0 0 6px;
-  font-size: 15.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.pillars p {
-  margin: 0;
-  font-size: 14px;
-  color: var(--ink-2);
-  line-height: 1.55;
-}
 
 /* High-Contrast Dark Code Blocks */
 .code-card {
@@ -473,5 +391,4 @@ tbody tr.is-nyx td:first-child { color: var(--accent); font-weight: 700; }
   .nav a:nth-child(-n+3) { display: none; }
   .hero { padding: 40px 0 36px; }
   .sec { padding: 40px 0; }
-  .key-cards, .pillars { grid-template-columns: 1fr; }
 }
